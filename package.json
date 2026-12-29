@@ -1,0 +1,14 @@
+{
+  "name": "tampermonkey-salesforce-tools",
+  "private": true,
+  "license": "SEE LICENSE IN LICENSE.txt",
+  "scripts": {
+    "build": "node build.js",
+    "check": "node build.js --check && eslint .",
+    "test": "node --test --test-concurrency=1 --test-force-exit tests/snippets.test.js tests/liste.test.js tests/daten.test.js"
+  },
+  "devDependencies": {
+    "eslint": "^9.0.0",
+    "playwright": "1.63.0"
+  }
+}

@@ -1,9 +1,8 @@
 # Salesforce Tools – Tampermonkey Userscript
 
-> Entwickelt von Tobias Jurgan · Version 4.15.0
+> Entwickelt von Tobias Jurgan · Version 5.0.0
 
-Erweitert Salesforce Lightning um fünf Hauptfunktionen:
-**Zeilen-Markierung** in Case-Listen, **Text-Snippets** mit Platzhalterauflösung, **Auto-Refresh** mit Countdown, **Geräte-Doku-Lookup** per Textauswahl und **Adress-Shortcuts** für Google Maps.
+Erweitert Salesforce Lightning um **farbige Zeilen** in Case-Listen, **Textbausteine** mit Platzhaltern, **Auto-Refresh mit Alarm**, eine **Case-Karte** mit Links zum Gerät und **Google-Maps-Knöpfe** für markierte Adressen.
 
 ---
 
@@ -13,8 +12,9 @@ Erweitert Salesforce Lightning um fünf Hauptfunktionen:
 - [Funktionen im Überblick](#funktionen-im-überblick)
 - [Markierung (Regeln)](#markierung-regeln)
 - [Snippets / Textbausteine](#snippets--textbausteine)
-- [Auto-Refresh](#auto-refresh)
-- [Adress-Shortcuts (Google Maps)](#adress-shortcuts-google-maps)
+- [Auto-Refresh und Alarm](#auto-refresh-und-alarm)
+- [Case-Karte](#case-karte)
+- [Doku und Adressen](#doku-und-adressen)
 - [Einstellungen](#einstellungen)
 - [Export / Import](#export--import)
 - [Tastenkürzel](#tastenkürzel)
@@ -57,7 +57,7 @@ Danach den Browser einmal komplett schließen und neu öffnen.
 ### Schritt 4: Prüfen, ob es läuft
 
 1. Salesforce öffnen (bzw. die Seite mit **F5** neu laden)
-2. Unten rechts erscheint der schwebende **„SF Tools"**-Button — Klick darauf (oder `Alt+R`) öffnet das Panel
+2. Oben in der Salesforce-Kopfleiste erscheint ein **Stift-Symbol**. Ein Klick darauf (oder `Alt+R`) öffnet das Panel. Beim ersten Mal fragt es kurz Name und Sprache ab.
 
 Fertig! 🎉
 
@@ -69,15 +69,14 @@ Fertig! 🎉
 
 | Funktion | Beschreibung |
 |---|---|
-| **Zeilen-Markierung** | Case-Listenzeilen farblich hervorheben nach frei definierbaren Regeln |
-| **Snippets** | Textbausteine per Kürzel in beliebige SF-Textfelder einfügen |
-| **Platzhalterauflösung** | `{name}`, `{datum}`, `{!Case.CaseNumber}` etc. werden automatisch aus der Seite befüllt |
-| **Auto-Refresh** | Automatischer Refresh der Case-Liste mit Countdown im SF-Button |
-| **Adress-Shortcuts** | Markierte Adresse per Klick in Google Maps suchen oder Route von der eigenen Adresse planen |
-| **Auto-Wrap** | Anrede und Signatur automatisch um jeden Textbaustein legen |
-| **Rich-Text-Editor** | Fett, Kursiv, Links, Listen direkt im Snippet-Editor |
-| **Import/Export** | Regeln und Snippets als JSON-Datei sichern und teilen |
-| **Sprache** | Deutsch/Englisch pro Snippet, Sprachumschaltung beim Einfügen |
+| **Markierung** | Färbt Zeilen der Case-Liste nach eigenen Regeln, auch nach Alter oder Frist |
+| **Alarm** | Meldet neue Treffer einzelner Regeln per Tab-Titel, Ton oder Desktop-Hinweis |
+| **Snippets** | Textbausteine per Kürzel einfügen, Platzhalter werden aus dem Case gefüllt |
+| **Case-Karte** | Doku-Links zum Gerät, Kopfdaten kopieren, fehlende Angaben erfragen, Wiedervorlage |
+| **Doku und Adressen** | Knöpfe neben markierten Gerätecodes und Adressen |
+| **Sichern und teilen** | Backup, automatische Sicherungen, Team-Datei mit Stand |
+
+Der Punkt am Stift-Symbol zeigt die Überwachung: grün läuft, gelb ruht oder braucht Hilfe, grau ist aus.
 
 ---
 
@@ -95,6 +94,8 @@ Regeln werden in der angezeigten Reihenfolge geprüft. **Die erste passende Rege
 | `!Begriff` | NICHT: darf nicht vorkommen | `SLA + !closed` |
 | `/regex/i` | Regulärer Ausdruck | `/Fehler\s*\d+/i` |
 | `Spalte=Wert` | Nur in dieser Spalte suchen | `Status=Neu` |
+| `Alter > 4h` | Zeile ist älter als 4 Stunden (`min`, `h`, `d`) | `Alter > 2d` |
+| `Frist < 1h` | Frist läuft in weniger als 1 Stunde ab oder ist abgelaufen | `Frist < 30min + Status=Neu` |
 
 Kombinationen sind möglich: `SLA + dringend | urgent | eilig`
 
@@ -102,7 +103,9 @@ Kombinationen sind möglich: `SLA + dringend | urgent | eilig`
 
 ### Ordner
 
-Regeln lassen sich in Ordnern gruppieren. Klick auf den „Ordner"-Button im Panel erstellt einen neuen Ordner. Regeln per Drag & Drop in Ordner ziehen.
+Regeln lassen sich in Ordnern gruppieren. Klick auf den „Ordner"-Button im Panel erstellt einen neuen Ordner. Regeln per Drag & Drop in Ordner ziehen oder über „⋯“ zuordnen. Dort lässt sich eine Regel auch auf die aktuelle Listenansicht beschränken. „Ansicht: Priorität“ zeigt alle Regeln in der Reihenfolge, in der sie geprüft werden.
+
+In den Einstellungen zuschaltbar, ab Werk aus: Regelname in der Zeile, Kennzeichen für mehrere Cases derselben Firma, Farb-Legende.
 
 ---
 
@@ -118,6 +121,8 @@ Tippt man den konfigurierten Prefix (Standard: `;;`) in ein beliebiges Textfeld,
 ;;en gruss    → zeigt nur EN-Variante
 Tab / Enter   → ausgewähltes Snippet einfügen
 ↑ ↓           → im Dropdown navigieren
+Alt+1 … Alt+9 → Treffer direkt einfügen
+Umschalt+Enter → ohne Anrede und Signatur einfügen
 Esc           → Dropdown schließen
 ```
 
@@ -139,15 +144,22 @@ Platzhalter werden beim Einfügen automatisch aus der aktuellen SF-Seite befüll
 | `{firma}` | Firmenname (Account) |
 | `{seriennummer}` | Seriennummer aus dem Case |
 | `{|}` | Cursor-Position nach dem Einfügen |
-| `{eingabe:Beschriftung}` | Fragt beim Einfügen interaktiv nach dem Wert |
+| `{eingabe:Beschriftung}` | Fragt beim Einfügen nach dem Wert, alle Fragen in einem Formular |
+| `{auswahl:Weg:Telefon\|Teams}` | Auswahl beim Einfügen |
 | `{!Case.CaseNumber}` | SF-Merge-Feld: Vorgangsnummer |
 | `{!Contact.Salutation}` | SF-Merge-Feld: Anrede des Kontakts |
 | `{!Contact.LastName}` | SF-Merge-Feld: Nachname des Kontakts |
 | `{!Account.FTXTAccountName__c}` | SF-Merge-Feld: Account-Name |
 
-### Auto-Wrap
+Ohne Kontakt entsteht eine neutrale Anrede („Guten Tag,“) und ein Hinweis. Andere leere Felder erscheinen als `[Ort]` usw. Findet das Skript ein Feld nicht, lässt sich seine Bezeichnung unter Einstellungen → Feldzuordnung eintragen.
 
-Wenn in den Einstellungen aktiviert, wird beim Einfügen eines Snippets automatisch die konfigurierte Anrede davor und die Signatur danach eingefügt. Gilt nicht, wenn das Snippet selbst die Anrede oder Signatur ist.
+### Sprache
+
+„Automatisch“ richtet sich nach dem Feld „Kommunikationssprache“ im Case. Fehlt die englische Fassung eines Snippets, wird der deutsche Text eingefügt und das gemeldet.
+
+### Anrede und Signatur automatisch
+
+Legt Anrede und Signatur um den Text, ab Werk nur im E-Mail-Editor. Enthält das Snippet schon eine Anrede oder Grußformel, kommt keine zweite dazu.
 
 ### Ordner
 
@@ -155,72 +167,54 @@ Snippets lassen sich in Ordner gruppieren (Feld „Ordner" im Editor oder „Ord
 
 ---
 
-## Auto-Refresh
+## Auto-Refresh und Alarm
 
-- Nur aktiv auf Case-Listen- und WorkOrder-Seiten
-- Countdown erscheint direkt im Salesforce-Refresh-Button
-- Refresh wird **übersprungen** wenn der Benutzer gerade aktiv tippt (verhindert Datenverlust)
-- Neu eingetroffene Zeilen blinken nach dem Refresh kurz auf
-- Intervall frei einstellbar (min. 5 Sek.)
+- Läuft nur in **Case-Listen** und klickt dort den Aktualisieren-Knopf von Salesforce
+- Wartet, solange du tippst
+- Intervall in den Einstellungen, mindestens 5 Sekunden
+- **Alarm:** Glocke an einer Regel einschalten. Gemeldet wird, was nach dem Öffnen neu dazukommt
+
+**Grenzen:** Der Alarm läuft nur, solange die Case-Liste offen ist, am besten in einem eigenen Browser-Tab. Browser bremsen Tabs im Hintergrund auf etwa einen Takt pro Minute. Für verbindliche SLA-Fristen braucht es eine Eskalation in Salesforce selbst.
 
 ---
 
-## Adress-Shortcuts (Google Maps)
+## Case-Karte
 
-Eine Adresse in Salesforce markieren (z.B. die Kundenadresse im Case) → neben der Auswahl erscheinen zwei Schaltflächen:
+Ist ein Case offen, steht oben im Panel:
 
-- **🗺️ GMaps** — sucht die markierte Adresse in Google Maps (neuer Tab)
-- **🚗 Route** — plant die Route von der eigenen Adresse (Einstellungen → „Karten / Route" → „Meine Adresse") zur markierten Adresse
+- **Dieses Gerät:** passende Links aus dem Doku-Tab
+- **Kopfdaten kopieren:** Nummer, Betreff, Firma, Gerät, Seriennummer und Link als Text
+- **Angaben erfragen:** erstellt eine Rückfrage mit den ausgewählten Punkten
+- **Wiedervorlage:** Erinnerung in diesem Browser. Gespeichert werden nur Case-ID und Uhrzeit
 
-Erkannt werden Texte, die wie eine Adresse aussehen (PLZ, Straße mit Hausnummer oder Komma-Schreibweise). Beide Shortcuts hängen am „Lookup aktiv"-Schalter im Doku-Tab. Die Links öffnen sich ausschließlich per Klick — es findet keine automatische Anfrage an Google statt.
+---
+
+## Doku und Adressen
+
+Text in Salesforce markieren, dann erscheinen daneben passende Knöpfe:
+
+- **Doku-Links** bei Gerätecodes und Seriennummern (Links im Doku-Tab anlegen, `%s` steht für den Code)
+- **Google Maps** und **Route** bei Adressen. Die Startadresse steht in den Einstellungen
+- **Regel anlegen** in der Case-Liste
+
+Es öffnet sich nichts von allein, nur per Klick.
 
 ---
 
 ## Einstellungen
 
-| Einstellung | Beschreibung |
-|---|---|
-| **Trigger-Prefix** | Zeichen das das Snippet-Dropdown auslöst (Standard: `;;`) |
-| **Dein Name** | Wird für den `{name}`-Platzhalter verwendet |
-| **Default language** | Welche Snippet-Sprache standardmäßig verwendet wird (DE/EN) |
-| **Auto-Wrap** | Anrede und Signatur automatisch ein-/ausschalten |
-| **Anrede / Signatur** | Welche Snippets für Auto-Wrap genutzt werden |
-| **Meine Adresse** | Startadresse für den „Route"-Shortcut (Sektion „Karten / Route"); wird nur lokal gespeichert |
+Zahnrad oben im Panel. Dort stehen Name, Kürzel-Anfang, Sprache, Auto-Refresh, Alarm, Anzeige, Anrede und Signatur, Startadresse, Feldzuordnung, Sicherungen und die **Diagnose**. Sie zeigt, was das Skript auf der Seite findet, und enthält keine Kundendaten.
 
 ---
 
 ## Export / Import
 
-### Export
+- **Mein Backup:** alles, mit Name und Startadresse. Nur für dich
+- **Für Kollegen:** Team-Datei ohne Name und Adresse, mit Namen und Stand. Ein neuer Stand ändert nur Einträge, die du nicht selbst angepasst hast
+- **Datei importieren:** zeigt vorab den Inhalt, einzelne Bereiche sind abwählbar. **Ersetzen** überschreibt diese Bereiche, **Hinzufügen** ergänzt nur Neues
+- Vor jedem Import und Zurücksetzen entsteht eine Sicherung (die letzten drei). Zusätzlich gibt es „Rückgängig“
 
-Im Panel → Tab „Einstellungen" → Sektion „Backup":
-- **↓ Alles exportieren** — Regeln, Snippets, Doku-Links, Ordner-Reihenfolgen und Einstellungen als eine JSON-Datei
-- **↓ Markierungen** — nur Regeln + Ordner
-- **↓ Snippets** — nur Snippets + Ordner-Reihenfolge
-- **↓ Doku-Links** — nur die Doku-Link-Vorlagen
-
-### Import
-
-- **↑ Datei importieren** — JSON-Datei auswählen. Ein Dialog zeigt vorab, was die Datei enthält, und bietet zwei Modi:
-  - **Ersetzen** — überschreibt die vorhandenen Daten der enthaltenen Bereiche
-  - **Hinzufügen** — ergänzt nur Neues (Duplikate werden über Stichwort/Trigger/URL erkannt und übersprungen); eigene Einstellungen bleiben unverändert. Ideal, um Regeln oder Snippets von Kollegen zu übernehmen.
-- Beide Modi sind per Toast-Button rückgängig machbar. Erkennt alle Export-Formate, auch reine Doku-Link-Dateien.
-
-### Format (v4.0.0)
-
-```json
-{
-  "rules": [
-    { "id": "k1abc", "term": "24/7 + SLA", "color": "#ffcccc", "enabled": true, "folder": null }
-  ],
-  "snippets": [
-    { "id": "k2def", "trigger": "anrede", "label": "Anrede DE", "body": "Guten Tag ...", "bodyEn": "Dear ...", "category": "Standard", "richText": true }
-  ],
-  "folders": [],
-  "prefix": ";;",
-  "username": "Max Mustermann"
-}
-```
+Backups älterer Versionen lassen sich weiter importieren. Name und Adresse aus fremden Dateien werden nur auf Wunsch übernommen.
 
 ---
 
@@ -233,6 +227,8 @@ Im Panel → Tab „Einstellungen" → Sektion „Backup":
 | `;;` | Snippet-Dropdown öffnen (in Textfeldern) |
 | `↑ ↓` | Im Snippet-Dropdown navigieren |
 | `Enter` / `Tab` | Snippet einfügen |
+| `Umschalt+Enter` | Snippet ohne Anrede und Signatur einfügen |
+| `Alt+1` … `Alt+9` | Treffer direkt einfügen |
 
 ---
 
@@ -242,14 +238,15 @@ Das Skript verarbeitet Daten ausschließlich lokal im Browser des angemeldeten B
 
 **Was das Skript tut:**
 - Liest Feldwerte aus dem Salesforce-DOM, die dem Benutzer bereits angezeigt werden (Vorgangsnummer, Kontaktname, Anrede, Telefon u. a.)
-- Ruft für die Platzhalter-Auflösung (Anrede, Nachname, Telefon) Kontaktfelder über die Salesforce-eigene UI API ab — ausschließlich same-origin innerhalb der bestehenden Benutzersitzung und nur für Datensätze, die der Benutzer ohnehin geöffnet hat und sehen darf. Diese Daten werden nur flüchtig im Arbeitsspeicher gehalten und nicht gespeichert.
-- Speichert Regeln, Snippets und Einstellungen im lokalen Browserspeicher (`localStorage`) des jeweiligen Geräts
+- Ruft für die Platzhalter-Auflösung den Kontakt des offenen Cases und dessen Felder (Name, Anrede, Telefon) über die Salesforce-eigene UI API ab — ausschließlich same-origin innerhalb der bestehenden Benutzersitzung und nur für Datensätze, die der Benutzer ohnehin geöffnet hat und sehen darf. Diese Daten werden nur flüchtig im Arbeitsspeicher gehalten und nicht gespeichert.
+- Speichert Regeln, Snippets, Einstellungen und Wiedervorlagen (nur Case-ID und Uhrzeit) im lokalen Browserspeicher (`localStorage`) des jeweiligen Geräts
 - Stellt Textbausteine mit aufgelösten Platzhaltern zur Verfügung
-- Öffnet bei den Adress-Shortcuts („GMaps"/„Route") **auf Klick** einen Google-Maps-Link in einem neuen Browser-Tab — die markierte Adresse (und beim Routen die eigene Startadresse) ist dabei Teil der aufgerufenen URL. Das geschieht nie automatisch, sondern nur durch bewussten Klick des Benutzers
+- Öffnet Doku-Links **auf Klick**. Der Gerätecode oder die Seriennummer ist dann Teil der aufgerufenen Adresse
+- Öffnet bei „Google Maps“ und „Route“ **auf Klick** einen Google-Maps-Link in einem neuen Browser-Tab — die markierte Adresse (und beim Routen die eigene Startadresse) ist dabei Teil der aufgerufenen URL. Das geschieht nie automatisch, sondern nur durch bewussten Klick des Benutzers
 
 **Was das Skript nicht tut:**
-- Überträgt keine Daten automatisch an externe Server oder Dritte (einzige Ausnahme: der bewusste Klick auf einen Adress-Shortcut öffnet Google Maps, s.o.)
-- Speichert keine Kunden- oder Kontaktdaten dauerhaft (weder lokal noch extern)
+- Überträgt keine Daten automatisch an externe Server oder Dritte (Daten verlassen Salesforce nur, wenn du einen Doku- oder Google-Maps-Link anklickst, s. o.)
+- Speichert keine Kunden- oder Kontaktdaten dauerhaft. Ausnahme: die Case-ID einer Wiedervorlage, bis sie erledigt ist
 - Schreibt oder verändert keine Daten in Salesforce (rein lesender Zugriff)
 - Zeichnet keine Nutzerinteraktionen auf
 
@@ -264,15 +261,30 @@ Das Skript verarbeitet Daten ausschließlich lokal im Browser des angemeldeten B
 | Skript lädt nicht | Browser neu laden (F5). Tampermonkey-Icon prüfen ob Skript aktiv |
 | Button nicht sichtbar | Skript läuft auf allen Lightning-Seiten (`/lightning/*`); Zeilen-Markierung und Auto-Refresh sind nur auf Case-Listen aktiv |
 | Snippet-Dropdown erscheint nicht | Prefix korrekt? Standard ist `;;`. In Einstellungen prüfen |
-| Anrede/Name leer | Feld muss im SF-Layout sichtbar sein. Seite neu laden und erneut versuchen |
-| Regeln verschwunden | localStorage gelöscht? → Export-Datei einspielen |
-| Auto-Refresh funktioniert nicht | F12-Konsole prüfen auf `[SFHL]`-Meldungen. SF könnte Button-Selektoren geändert haben |
+| Anrede/Name leer | Hat der Case einen Kontakt? Sonst Einstellungen → Diagnose öffnen und bei Bedarf die Feldzuordnung ergänzen |
+| Regeln verschwunden | Einstellungen → Sicherungen wiederherstellen oder Backup importieren |
+| Auto-Refresh funktioniert nicht | Einstellungen → Diagnose öffnen. Dort steht, ob der Aktualisieren-Knopf gefunden wird |
+| Alarm bleibt stumm | Punkt am Stift-Symbol gelb? Dann ist keine Case-Liste offen. Ton spielt der Browser erst nach einem Klick auf der Seite |
 
-**Debug:** Browser-Konsole (F12) öffnen — alle Skript-Meldungen erscheinen mit `[SFHL]`-Prefix.
+**Für Fehlermeldungen:** Einstellungen → Diagnose → kopieren. Der Text enthält keine Kundendaten.
 
 ---
 
 ## Entwicklung
+
+Bearbeitet wird in `src/`. Daraus entsteht die eine Datei, die Tampermonkey lädt. `sfautorefreshhighlights.user.js` nicht von Hand ändern.
+
+```
+npm install                       einmalig
+npx playwright install chromium   einmalig, Browser für die Tests
+npm run build                     src/ zusammensetzen
+npm run check                     Datei aktuell? Code sauber?
+npm test                          Tests im Browser mit nachgebauten Salesforce-Seiten
+```
+
+Für eine neue Version `@version` und `VERSION` in `src/00-kopf-speicher-daten.js` erhöhen.
+
+**Achtung:** `main` geht über das Auto-Update an alle Nutzer. Deshalb erst auf einem Zweig arbeiten, dort in echtem Salesforce testen und dann übernehmen. Empfehlung: `main` in GitHub schützen und die Prüfung „Prüfung / pruefung“ verlangen.
 
 **Aktive URLs (`@match`):**
 - `https://*.lightning.force.com/lightning/*` — Funktioniert auf jeder Salesforce-Org. Snippets laufen auch auf direkt geöffneten Case-/WorkOrder-Detailseiten (Deep-Link, F5). Zeilen-Markierung und Auto-Refresh aktivieren sich nur auf Case-Listenansichten.
@@ -289,13 +301,19 @@ Das Skript verarbeitet Daten ausschließlich lokal im Browser des angemeldeten B
 | `sfhl_panel_width` | Panel-Breite in Pixeln |
 | `sfhl_snip_prefix` | Snippet-Trigger-Prefix |
 | `sfhl_snip_username` | Benutzername für `{name}` |
-| `sfhl_default_language` | Standard-Snippetsprache (`de`/`en`) |
+| `sfhl_default_language` | Standard-Snippetsprache (`auto`/`de`/`en`) |
 | `sfhl_wrap_enabled` | Auto-Wrap ein/aus |
 | `sfhl_cat_order_v1` | Reihenfolge der Snippet-Ordner |
 | `sfhl_doku_links` | Doku-Link-Vorlagen (Array) |
 | `sfhl_doku_cat_order_v1` | Reihenfolge der Doku-Ordner |
 | `sfhl_doku_enabled` | Doku-Lookup ein/aus |
 | `sfhl_home_address` | Eigene Adresse für den „Route"-Shortcut |
+| `sfhl_field_map_v1` | Eigene Feldbezeichnungen |
+| `sfhl_missing_items` | Punkte für „Angaben erfragen“ |
+| `sfhl_reminders_v1` | Wiedervorlagen (Case-ID, Uhrzeit) |
+| `sfhl_backups_v1` | Automatische Sicherungen |
+| `sfhl_team` | Name und Stand der Team-Datei |
+| `sfhl_wrap_scope` | Anrede/Signatur nur in E-Mails oder überall |
 | `sfhl_rules_enabled` | Zeilen-Markierung ein/aus |
 | `sfhl_snip_enabled` | Snippets ein/aus |
 

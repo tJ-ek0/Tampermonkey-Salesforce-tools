@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Salesforce List Markierung + Snippets
 // @namespace    https://github.com/tJ-ek0/Tampermonkey-Salesforce-tools
-// @version      4.15.0
+// @version      5.0.0
 // @description  Markiert Case-Listen farblich + Textbausteine mit Trigger, Platzhaltern, Rich-Text. Drag&Drop, Farbpalette, Auto-Refresh. UND/NICHT/Regex-Regeln, Clipboard-Kopie. DOM-basierte Platzhalter.
 // @author       Tobias Jurgan
 // @license      MIT
@@ -19,7 +19,8 @@
   'use strict';
   // Nicht in iframes ausführen (Hauptseite handhabt iframes via doAttachToDoc)
   if (window !== window.top) return;
-  const VERSION = '4.15.0';
+  const VERSION = '5.0.0';
+  let _ready = false; // erst nach vollständigem Laden aktiv werden
   console.log('[SFHL] v' + VERSION + ' gestartet');
 
 
@@ -38,18 +39,25 @@
   const LS_WRAP_ON   = 'sfhl_wrap_enabled';    // Auto-Wrap an/aus
   const LS_WRAP_ANR  = 'sfhl_wrap_anrede';     // Trigger des Anrede-Snippets
   const LS_WRAP_SIG  = 'sfhl_wrap_signatur';   // Trigger des Signatur-Snippets
-  const LS_DEF_LANG  = 'sfhl_default_language'; // 'de' oder 'en'
+  const LS_DEF_LANG  = 'sfhl_default_language'; // 'de', 'en' oder 'auto' (aus dem Case)
+  const LS_ALIVE     = 'sfhl_alarm_alive';     // Lebenszeichen: in einem Tab läuft die Überwachung
+  const LS_REMIND    = 'sfhl_reminders_v1';    // Wiedervorlagen, nur Case-ID und Uhrzeit
+  const LS_BACKUPS   = 'sfhl_backups_v1'; // automatische Sicherungen (max. 3)
 
   // ===== Helpers =====
   function uid() { return 'k' + Math.random().toString(36).slice(2, 10); }
-  // FIX v4.6.4: localStorage-Schreibfehler (Quota) nicht mehr stumm schlucken —
-  // Nutzer verliert sonst Daten ohne es zu merken. toast() existiert erst später,
-  // daher try/catch um den Aufruf.
+  // Fehler nicht still verschlucken: die letzten 30 stehen in der Diagnose (Einstellungen).
+  const _errLog = [];
+  function logErr(where, e) {
+    _errLog.push(new Date().toLocaleTimeString('de-DE') + ' ' + where + ': ' + String((e && e.message) || e).slice(0, 160));
+    if (_errLog.length > 30) _errLog.shift();
+  }
+  // localStorage-Schreibfehler (Quota) sichtbar machen. toast() existiert erst später.
   function lsSet(key, val) {
     try { localStorage.setItem(key, val); return true; }
     catch (e) {
-      console.warn('[SFHL] localStorage-Schreibfehler (' + key + '):', e);
-      try { toast('Speichern fehlgeschlagen — localStorage voll? Bitte exportieren!', 'error', 8000); } catch {}
+      logErr('Speichern ' + key, e);
+      try { toast('Speichern fehlgeschlagen. Ist der Browserspeicher voll? Bitte ein Backup exportieren.', 'warn', 8000); } catch { /* UI noch nicht bereit */ }
       return false;
     }
   }
@@ -79,7 +87,10 @@
   const PREFIXES = [';;', '//', '::', '!!', '@@'];
 
   // HTML Sanitizer (whitelist-based)
-  const SAFE_TAGS = new Set(['b','i','u','a','br','p','ul','ol','li','strong','em','span']);
+  const SAFE_TAGS = new Set(['b','i','u','s','strike','a','br','p','div','ul','ol','li','strong','em','span']);
+  const DROP_TAGS = new Set(['script','style','template','noscript','title','iframe','object']);
+  // Unbekannte Block-Elemente (z.B. aus Word) werden zu <div>, damit Zeilen getrennt bleiben.
+  const BLOCK_TAGS = new Set(['h1','h2','h3','h4','h5','h6','tr','section','article','blockquote','pre','header','footer']);
   const SAFE_ATTRS = { a: new Set(['href','target','title']), span: new Set(['style']) };
   // FIX #14 (Security): Allowlist für href-Protokolle statt nur javascript:-Blocklist
   const SAFE_PROTOCOLS = new Set(['https:', 'http:', 'mailto:', 'tel:']);
@@ -105,7 +116,13 @@
         if (ch.nodeType === 3) continue; // text node OK
         if (ch.nodeType !== 1) { ch.remove(); continue; }
         const tag = ch.tagName.toLowerCase();
-        if (!SAFE_TAGS.has(tag)) { ch.replaceWith(...ch.childNodes); continue; }
+        if (DROP_TAGS.has(tag)) { ch.remove(); continue; }
+        if (!SAFE_TAGS.has(tag)) {
+          clean(ch);
+          if (BLOCK_TAGS.has(tag)) { const d = doc.createElement('div'); d.append(...ch.childNodes); ch.replaceWith(d); }
+          else ch.replaceWith(...ch.childNodes);
+          continue;
+        }
         const allowed = SAFE_ATTRS[tag] || new Set();
         for (const attr of Array.from(ch.attributes)) {
           if (!allowed.has(attr.name)) { ch.removeAttribute(attr.name); continue; }
@@ -128,11 +145,58 @@
     return doc.body.innerHTML;
   }
 
-  // Markdown links [text](url) -> <a> or plain url
-  function resolveLinks(text, asHtml) {
-    return text.replace(/\[([^\]]+)\]\(([^)]+)\)/g, (_, label, url) => {
-      return asHtml ? `<a href="${escH(url)}" target="_blank" rel="noopener">${escH(label)}</a>` : `${label}: ${url}`;
-    });
+  // Der Editor erzeugt bei Enter <div>-Absätze. Beim Einfügen zählen aber nur <br>, sonst kleben
+  // Zeilen zusammen. Diese Funktion wandelt Absätze so in <br>, wie sie der Browser anzeigt.
+  // lists:false macht aus Listen Textzeilen ("• Punkt"), für Felder ohne Listen-Unterstützung.
+  function flattenBlocks(html, { lists = true } = {}) {
+    const src = new DOMParser().parseFromString(html, 'text/html').body;
+    const out = document.implementation.createHTMLDocument('').createElement('div');
+    const mk = tag => out.ownerDocument.createElement(tag);
+    const isBlock = n => !!n && n.nodeType === 1 && /^(DIV|P|UL|OL|LI)$/.test(n.tagName);
+    const run = (root, target0) => {
+      let need = false, needIsBr = false, open = false; // offener Umbruch / Text in der aktuellen Zeile
+      const flush = t => { if (need) { t.appendChild(mk('br')); need = needIsBr = false; } };
+      const br = t => { flush(t); need = needIsBr = true; open = false; };
+      const blockEdge = () => { if (open) { need = true; open = false; } };
+      const text = (t, s) => { if (s) { flush(t); t.appendChild(out.ownerDocument.createTextNode(s)); open = true; } };
+      const walk = (n, t) => {
+        if (n.nodeType === 3) {
+          const s = n.nodeValue;
+          if (/^\s*$/.test(s) && s.includes('\n') && (isBlock(n.previousSibling) || isBlock(n.nextSibling))) return;
+          s.split('\n').forEach((line, i) => { if (i) br(t); text(t, line); });
+          return;
+        }
+        if (n.nodeType !== 1) return;
+        const tag = n.tagName;
+        if (tag === 'BR') { br(t); return; }
+        if (tag === 'DIV' || tag === 'P') { blockEdge(); n.childNodes.forEach(c => walk(c, t)); blockEdge(); return; }
+        if (tag === 'UL' || tag === 'OL') {
+          if (lists) {
+            if (needIsBr) flush(t);
+            need = needIsBr = open = false;
+            const l = mk(tag.toLowerCase());
+            for (const li of n.children) { const x = mk('li'); run(li, x); l.appendChild(x); }
+            t.appendChild(l);
+          } else {
+            [...n.children].forEach((li, i) => { blockEdge(); text(t, tag === 'OL' ? (i + 1) + '. ' : '\u2022 '); li.childNodes.forEach(c => walk(c, t)); });
+            blockEdge();
+          }
+          return;
+        }
+        if (tag === 'LI') { blockEdge(); n.childNodes.forEach(c => walk(c, t)); blockEdge(); return; }
+        const el = n.cloneNode(false); const keep = out.ownerDocument.importNode(el, false);
+        flush(t); t.appendChild(keep); n.childNodes.forEach(c => walk(c, keep));
+      };
+      root.childNodes.forEach(c => walk(c, target0));
+      if (needIsBr) flush(target0); // bewusst gesetzter Umbruch am Ende bleibt
+    };
+    run(src, out);
+    return out.innerHTML;
+  }
+
+  // Markdown-Links [text](url) → <a>. Eingabe ist bereits HTML, daher nur Anführungszeichen maskieren.
+  function resolveLinks(html) {
+    return html.replace(/\[([^\]<>]+)\]\(((?:https?:|mailto:|tel:)[^)\s<>]+)\)/gi, (_, label, url) => `<a href="${url.replace(/"/g, '&quot;')}" target="_blank" rel="noopener">${label}</a>`);
   }
 
   // ===== Color Presets =====
@@ -151,47 +215,82 @@
     { id:uid(), term:'Complaint - Prio',                        color:'#ffd8b1', enabled:true },
     { id:uid(), term:'ET:',                                     color:'#f8d7da', enabled:true },
   ];
-  function loadRules() {
-    try {
-      let raw = localStorage.getItem(LS_CFG);
-      if (raw) { const p = JSON.parse(raw); if (Array.isArray(p)) return p.map(e => ({ id:e.id||uid(), term:String(e.term||''), color:safeColor(e.color), enabled:e.enabled!==false, folder:e.folder||null, alarm:e.alarm===true })); }
-      raw = localStorage.getItem(LS_CFG_OLD);
-      if (raw) { const p = JSON.parse(raw); if (Array.isArray(p)) return p.slice().sort((a,b)=>(b.priority||0)-(a.priority||0)).map(e=>({id:e.id||uid(),term:String(e.term||''),color:safeColor(e.color),enabled:true,folder:null})); }
-    } catch {}
-    return RULE_DEFAULTS.map(e => ({ ...e, id: uid(), folder: null }));
+  function normRule(e) {
+    const r = { id: String(e.id || uid()), term: String(e.term || ''), color: safeColor(e.color), enabled: e.enabled !== false, folder: e.folder || null, alarm: e.alarm === true };
+    if (e.view) { r.view = String(e.view).slice(0, 120); r.viewLabel = String(e.viewLabel || e.view).slice(0, 80); }
+    if (e.team && e.team.n) r.team = { n: String(e.team.n), tid: String(e.team.tid), h: String(e.team.h) };
+    return r;
   }
-  function saveRules() { lsSet(LS_CFG, JSON.stringify(RULES)); }
+  function normSnip(e) {
+    const s = { id: String(e.id || uid()), trigger: String(e.trigger || ''), label: String(e.label || ''), body: String(e.body || ''), bodyEn: String(e.bodyEn || ''), richText: true, category: String(e.category || ''), favorite: !!e.favorite };
+    if (e.team && e.team.n) s.team = { n: String(e.team.n), tid: String(e.team.tid), h: String(e.team.h) };
+    return s;
+  }
+  function normFolder(e) { return { id: String(e.id || uid()), name: String(e.name || '') }; }
+  function parseList(raw, normFn) {
+    try { const a = JSON.parse(raw); return Array.isArray(a) ? a.filter(x => x && typeof x === 'object').map(normFn) : null; }
+    catch (e) { if (raw) logErr('Daten lesen', e); return null; }
+  }
+  // Drei-Wege-Abgleich: zwei Browser-Tabs dürfen sich nicht gegenseitig überschreiben.
+  // base = zuletzt gemeinsamer Stand, cur = jetzt im Speicher, mine = dieser Tab.
+  function merge3(base, cur, mine) {
+    const by = a => new Map(a.map(x => [x.id, x])), B = by(base), C = by(cur), M = by(mine), js = JSON.stringify;
+    const pick = id => {
+      const b = B.get(id), c = C.get(id), m = M.get(id);
+      if (!m) return b ? null : c;                       // hier gelöscht / dort neu
+      if (!c) return b && js(b) === js(m) ? null : m;    // dort gelöscht / hier neu oder geändert
+      return b && js(b) === js(m) ? c : m;               // Änderung des anderen Tabs, sonst eigene
+    };
+    const ids = a => a.map(x => x.id);
+    const moved = js(ids(mine).filter(i => B.has(i))) !== js(ids(base).filter(i => M.has(i)));
+    const first = ids(moved ? mine : cur), second = ids(moved ? cur : mine);
+    second.forEach((id, i) => { if (!first.includes(id)) first.splice(i ? first.indexOf(second[i - 1]) + 1 : 0, 0, id); });
+    return first.map(pick).filter(Boolean);
+  }
+  const _base = {}; // letzter bekannter Speicherstand je Key (normalisiert)
+  function loadList(key, normFn, fallback) {
+    const raw = localStorage.getItem(key);
+    let list = parseList(raw, normFn);
+    if (!list) { if (raw) lsSet(key + '_defekt', raw); list = fallback(); } // unlesbare Daten aufheben statt löschen
+    const json = JSON.stringify(list);
+    if (raw !== json) lsSet(key, json); // IDs sofort festschreiben, sonst hätte jeder Browser-Tab andere
+    _base[key] = json;
+    return list;
+  }
+  function saveList(key, normFn, mine) {
+    mine = mine.map(normFn);
+    const cur = parseList(localStorage.getItem(key), normFn);
+    const base = JSON.parse(_base[key] || '[]');
+    const res = cur && JSON.stringify(cur) !== _base[key] ? merge3(base, cur, mine) : mine;
+    const json = JSON.stringify(res);
+    if (lsSet(key, json)) _base[key] = json;
+    return res;
+  }
+  const FRESH_INSTALL = !localStorage.getItem(LS_CFG) && !localStorage.getItem(LS_CFG_OLD) && !localStorage.getItem(LS_SNIP);
+  function loadRules() {
+    return loadList(LS_CFG, normRule, () => {
+      const old = parseList(localStorage.getItem(LS_CFG_OLD), e => ({ ...normRule({ ...e, enabled: true }), _p: e.priority || 0 }));
+      if (old) return old.sort((a, b) => b._p - a._p).map(normRule);
+      return RULE_DEFAULTS.map(e => normRule({ ...e, id: uid() }));
+    });
+  }
+  function saveRules() { RULES = saveList(LS_CFG, normRule, RULES); }
 
   // ===== Config: Snippets =====
+  const GREET_EN = 'Dear {!Contact.Salutation} {!Contact.LastName},';
   const SNIP_DEFAULTS = [
-    { id:uid(), trigger:"anrede", label:"Anrede DE", body:'Guten Tag {!Contact.Salutation} {!Contact.LastName},', richText:true, category:"Standard", favorite:false },
-    { id:uid(), trigger:"anredeen", label:"Anrede EN", body:'Dear {!Contact.Salutation} {!Contact.LastName},', richText:true, category:"Standard", favorite:false },
-    { id:uid(), trigger:"sig", label:"Signatur DE", body:'Freundliche Grüße<br><br>{name}', richText:true, category:"Standard", favorite:false },
+    { trigger: 'anrede', label: 'Anrede', body: 'Guten Tag {!Contact.Salutation} {!Contact.LastName},', bodyEn: GREET_EN, category: 'Standard' },
+    { trigger: 'anredeen', label: 'Anrede EN', body: GREET_EN, category: 'Standard' },
+    { trigger: 'sig', label: 'Signatur', body: 'Freundliche Grüße<br><br>{name}', bodyEn: 'Kind regards<br><br>{name}', category: 'Standard' },
   ];
-  function loadSnippets() {
-    try {
-      const raw = localStorage.getItem(LS_SNIP);
-      if (raw) { const p = JSON.parse(raw); if (Array.isArray(p)) return p.map(e => ({ id:e.id||uid(), trigger:String(e.trigger||''), label:String(e.label||''), body:String(e.body||''), bodyEn:String(e.bodyEn||''), richText:true, category:String(e.category||''), favorite:!!e.favorite })); }
-    } catch {}
-    return SNIP_DEFAULTS.map(e => ({ ...e, id: uid() }));
-  }
-  // FIX #10: Dirty-Flag-Saves — verhindert mehrfache requestIdleCallback-Registrierung
-  let _snipDirty = false, _snipFlushScheduled = false, _rulesDirty = false;
-  function saveSnippets(immediate=false) {
-    if (immediate) { lsSet(LS_SNIP, JSON.stringify(SNIPPETS)); _snipDirty=false; _snipFlushScheduled=false; return; }
-    _snipDirty = true;
-    if (_snipFlushScheduled) return;
-    _snipFlushScheduled = true;
-    const flush = () => { if (_snipDirty) { lsSet(LS_SNIP, JSON.stringify(SNIPPETS)); _snipDirty=false; } _snipFlushScheduled=false; };
-    if ('requestIdleCallback' in window) requestIdleCallback(flush, {timeout:500});
-    else setTimeout(flush, 500);
-  }
+  function loadSnippets() { return loadList(LS_SNIP, normSnip, () => SNIP_DEFAULTS.map(e => normSnip({ ...e, id: uid() }))); }
+  function saveSnippets() { SNIPPETS = saveList(LS_SNIP, normSnip, SNIPPETS); }
   // FIX #16: loadPrefix/loadDefaultLang cachen — vermeidet localStorage-Lesen bei jedem Tastendruck
   let _cachedPrefix = null;
   function loadPrefix() { if (_cachedPrefix === null) _cachedPrefix = localStorage.getItem(LS_PREFIX) || ';;'; return _cachedPrefix; }
-  function savePrefix(p) { _cachedPrefix = p; localStorage.setItem(LS_PREFIX, p); }
+  function savePrefix(p) { _cachedPrefix = p; lsSet(LS_PREFIX, p); }
   function loadUname() { return localStorage.getItem(LS_UNAME) || ''; }
-  function saveUname(n) { localStorage.setItem(LS_UNAME, n); }
+  function saveUname(n) { lsSet(LS_UNAME, String(n || '').slice(0, 100)); }
 
   // Refresh helpers
   function loadRefreshSecs() { const n = parseInt(localStorage.getItem(LS_REFRESH),10); return Number.isFinite(n)&&n>0?n:60; }
@@ -206,13 +305,17 @@
   function saveWrapAnrede(t) { localStorage.setItem(LS_WRAP_ANR, t); }
   function loadWrapSignatur() { return localStorage.getItem(LS_WRAP_SIG) || 'sig'; }
   function saveWrapSignatur(t) { localStorage.setItem(LS_WRAP_SIG, t); }
-  // Feature 2 (v4.4.0): Vorschau vor dem Einfügen (optional, Default aus)
+  // Wo der Rahmen gilt: 'mail' = nur E-Mail-Editor (Standard), 'all' = alle mehrzeiligen Felder
+  function loadWrapScope() { return localStorage.getItem('sfhl_wrap_scope') === 'all' ? 'all' : 'mail'; }
+  function saveWrapScope(v) { lsSet('sfhl_wrap_scope', v); }
   // v4.5.0: SLA-Alarm-Kanäle (sfhl_sla_blink/sound/notify). Blink default an, Rest aus.
   function loadSla(k) { const v = localStorage.getItem('sfhl_sla_' + k); return k === 'blink' ? v !== '0' : v === '1'; }
   function saveSla(k, on) { localStorage.setItem('sfhl_sla_' + k, on ? '1' : '0'); }
-  // v4.5.0: Listen-Features (Farb-Legende #2, Regel aus Auswahl #3) — beide default an.
-  function loadLegendOn() { return localStorage.getItem('sfhl_legend') !== '0'; }
+  // Farb-Legende ist ab Werk aus (war in 4.13 auf Wunsch entfernt), per Einstellung zuschaltbar.
+  function loadLegendOn() { return localStorage.getItem('sfhl_legend') === '1'; }
   function saveLegendOn(on) { localStorage.setItem('sfhl_legend', on ? '1' : '0'); }
+  function loadFlag(k) { return localStorage.getItem('sfhl_' + k) === '1'; }
+  function saveFlag(k, on) { lsSet('sfhl_' + k, on ? '1' : '0'); }
   function loadSelRuleOn() { return localStorage.getItem('sfhl_selrule') !== '0'; }
   function saveSelRuleOn(on) { localStorage.setItem('sfhl_selrule', on ? '1' : '0'); }
   // v4.5.0 #4: Button-Position (header | floating | hidden). Default floating = bisheriges Verhalten.
@@ -223,7 +326,7 @@
   // type ∈ root|serial|auftrag|order|free. url nutzt %s als Platzhalter (alle Vorkommen).
   function loadDokuOn() { return localStorage.getItem('sfhl_doku_enabled') !== '0'; }
   function saveDokuOn(on) { localStorage.setItem('sfhl_doku_enabled', on ? '1' : '0'); }
-  // v4.15.0: eigene Adresse als Startpunkt für den "Route"-Auswahl-Shortcut
+  // v5.0.0: eigene Adresse als Startpunkt für den "Route"-Auswahl-Shortcut
   function loadHomeAddr() { return localStorage.getItem('sfhl_home_address') || ''; }
   function saveHomeAddr(a) { localStorage.setItem('sfhl_home_address', String(a || '').slice(0, 200)); }
   function loadRulesOn() { return localStorage.getItem('sfhl_rules_enabled') !== '0'; }
@@ -234,21 +337,52 @@
   // "javascript:…%s" hätte sonst einen klickbaren JS-Link im Doku-Popup erzeugt.
   function isSafeDokuUrl(u) { return /^https?:\/\//i.test(u) && /%s/.test(u); }
   function loadDokuLinks() {
-    try { const raw = localStorage.getItem('sfhl_doku_links'); if (raw) { const p = JSON.parse(raw); if (Array.isArray(p)) return p.map(e => ({ id:e.id||uid(), key:String(e.key||''), label:String(e.label||''), type:String(e.type||'root'), url:String(e.url||''), category:String(e.category||''), enabled:e.enabled !== false })).filter(e => isSafeDokuUrl(e.url)); } } catch {}
+    try { const raw = localStorage.getItem('sfhl_doku_links'); if (raw) { const p = JSON.parse(raw); if (Array.isArray(p)) return p.map(e => ({ id:e.id||uid(), key:String(e.key||''), label:String(e.label||''), type:String(e.type||'root'), url:String(e.url||''), category:String(e.category||''), enabled:e.enabled !== false, ...(e.team && e.team.n ? { team: { n:String(e.team.n), tid:String(e.team.tid), h:String(e.team.h) } } : {}) })).filter(e => isSafeDokuUrl(e.url)); } } catch {}
     return [];
   }
   function saveDokuLinks(arr) { lsSet('sfhl_doku_links', JSON.stringify(arr || [])); }
+  { const raw = localStorage.getItem('sfhl_doku_links'); if (raw && /\{(?![^{}]*"id")/.test(raw)) saveDokuLinks(loadDokuLinks()); } // fehlende IDs einmalig festschreiben
   function loadDokuCatOrder() { try { const r = localStorage.getItem('sfhl_doku_cat_order_v1'); const p = r ? JSON.parse(r) : []; return Array.isArray(p) ? p.map(String) : []; } catch { return []; } }
   function saveDokuCatOrder(a) { lsSet('sfhl_doku_cat_order_v1', JSON.stringify(a || [])); }
   // v4.6.5: Reihenfolge der Snippet-Kategorien (Array von Namen). Kategorien, die nicht
   // in der Liste stehen, werden alphabetisch dahinter einsortiert.
   function loadCatOrder() { try { const r = localStorage.getItem('sfhl_cat_order_v1'); const p = r ? JSON.parse(r) : []; return Array.isArray(p) ? p.map(String) : []; } catch { return []; } }
   function saveCatOrder(a) { lsSet('sfhl_cat_order_v1', JSON.stringify(a || [])); }
-  // FIX #7: loadDefaultLang cachen
-  let _cachedLang = null;
-  function loadDefaultLang() { if (_cachedLang === null) _cachedLang = localStorage.getItem(LS_DEF_LANG) || 'de'; return _cachedLang; }
-  function saveDefaultLang(lang) { _cachedLang = lang; localStorage.setItem(LS_DEF_LANG, lang); }
+  // Snippet-Sprache: 'auto' liest das Feld „Kommunikationssprache" des Cases, sonst fest de/en.
+  function loadLangSetting() { const v = localStorage.getItem(LS_DEF_LANG); return v === 'de' || v === 'en' ? v : 'auto'; }
+  function saveDefaultLang(lang) { lsSet(LS_DEF_LANG, lang); }
+  let _caseLang = { url: '', at: 0, lang: '' };
+  function loadDefaultLang() {
+    const s = loadLangSetting();
+    if (s !== 'auto') return s;
+    if (_caseLang.url !== location.href || Date.now() - _caseLang.at > 3000) {
+      const v = readField('sprache').toLowerCase();
+      _caseLang = { url: location.href, at: Date.now(), lang: /engl|^en\b/.test(v) ? 'en' : 'de' };
+    }
+    return _caseLang.lang;
+  }
 
+  // Feldzuordnung: unter welchen Bezeichnungen ein Platzhalter im Case gesucht wird.
+  // Eigene Zuordnungen (Einstellungen → Feldzuordnung) ersetzen die Vorgabe.
+  const FIELD_DEFAULTS = {
+    seriennummer:   { l: ['seriennummer', 'serial number', 'serial no'], name: 'Seriennummer' },
+    produkt:        { l: ['produkt', 'product', 'device type', 'gerätetyp'], name: 'Gerätetyp' },
+    firma:          { l: ['account name', 'accountname', 'account-name', 'account', 'firma'], x: ['account owner', 'account-inhaber', 'accountinhaber', 'account number', 'accountnummer'], name: 'Firma' },
+    arbeitsauftrag: { l: ['arbeitsauftrag', 'work order'], name: 'Arbeitsauftrag' },
+    techniker:      { l: ['kommunikation', 'techniker', 'communication owner'], x: ['kommunikationssprache'], name: 'Techniker' },
+    vertrieb:       { l: ['vertrieb', 'innendienst', 'internal sales'], name: 'Vertrieb' },
+    kundennr:       { l: ['kundennr', 'kundennummer', 'sap', 'customer number'], name: 'Kundennummer' },
+    strasse:        { l: ['straße', 'strasse', 'street', 'anschrift'], name: 'Straße' },
+    ort:            { l: ['ort', 'city', 'stadt'], name: 'Ort' },
+    telefon:        { l: ['telefon', 'phone'], name: 'Telefon' },
+    mobil:          { l: ['mobil', 'mobile'], name: 'Mobil' },
+    sprache:        { l: ['kommunikationssprache', 'communication language', 'sprache', 'language'], name: 'Sprache des Kunden' },
+  };
+  function loadFieldMap() { try { const m = JSON.parse(localStorage.getItem('sfhl_field_map_v1') || '{}'); return m && typeof m === 'object' ? m : {}; } catch (e) { logErr('Feldzuordnung', e); return {}; } }
+  function readField(key) {
+    const own = String(loadFieldMap()[key] || '').split(',').map(s => s.trim()).filter(Boolean);
+    return own.length ? readSFField(own) : readSFField(FIELD_DEFAULTS[key].l, FIELD_DEFAULTS[key].x);
+  }
 
   // ===== Datenmigration (#18) =====
   function runMigrations() {
@@ -273,32 +407,19 @@
   }
   runMigrations();
 
-  let RULES = loadRules(); saveRules();
+  let RULES = loadRules();
   let SNIPPETS = loadSnippets();
 
-  // ===== Neue Default-Snippets automatisch einmergen =====
-  // Logik: Nur Snippets einfügen deren Trigger noch NICHT existiert.
-  // Eigene Snippets und bearbeitete Defaults bleiben unberührt.
-  (function mergeDefaultSnippets() {
-    if (localStorage.getItem(LS_SNIP_VER) === DATA_VERSION) return; // schon gemergt
-    const existingTriggers = new Set(SNIPPETS.map(s => s.trigger.toLowerCase()));
-    let added = 0;
-    for (const def of SNIP_DEFAULTS) {
-      if (!existingTriggers.has(def.trigger.toLowerCase())) {
-        SNIPPETS.push({ ...def, id: uid() });
-        added++;
-      }
-    }
-    if (added > 0) {
-      saveSnippets();
-    }
-    localStorage.setItem(LS_SNIP_VER, DATA_VERSION);
-  })();
+  // Neue Standard-Snippets ergänzen, deren Trigger noch nicht existiert. Eigene bleiben unberührt.
+  if (localStorage.getItem(LS_SNIP_VER) !== DATA_VERSION) {
+    const have = new Set(SNIPPETS.map(s => s.trigger.toLowerCase()));
+    for (const def of SNIP_DEFAULTS) if (!have.has(def.trigger)) SNIPPETS.push(normSnip({ ...def, id: uid() }));
+    lsSet(LS_SNIP_VER, DATA_VERSION);
+  }
+  saveSnippets();
 
-  // FIX #3: Doppeltes saveSnippets() entfernt — mergeDefaultSnippets() speichert bereits wenn nötig
-
-  function loadFolders() { try { const r = localStorage.getItem(LS_FOLDERS); return r ? JSON.parse(r) : []; } catch { return []; } }
-  function saveFolders() { lsSet(LS_FOLDERS, JSON.stringify(FOLDERS)); }
+  function loadFolders() { return loadList(LS_FOLDERS, normFolder, () => []); }
+  function saveFolders() { FOLDERS = saveList(LS_FOLDERS, normFolder, FOLDERS); }
   let FOLDERS = loadFolders();
 
   // QF5: nur ein Toast gleichzeitig — schnelle Folge-Toasts ersetzen den alten statt zu stapeln.
@@ -306,42 +427,102 @@
   let _toastEl = null;
   function toast(msg, type='info', dur=2500, action=null) {
     if (_toastEl) { _toastEl.remove(); _toastEl = null; }
-    const el = document.createElement('div'); el.className = `sfhl-toast sfhl-toast--${type}`; el.textContent = msg;
+    const el = document.createElement('div'); el.className = `sfhl-toast sfhl-toast--${type}`; el.setAttribute('role', 'status');
+    const tx = document.createElement('span'); tx.textContent = msg; el.appendChild(tx);
     if (action && typeof action.fn === 'function') {
       el.classList.add('has-action');
       const btn = document.createElement('button');
-      btn.className = 'sfhl-toast-act'; btn.textContent = action.label || 'OK';
-      btn.onclick = () => { el.remove(); if (_toastEl === el) _toastEl = null; try { action.fn(); } catch {} };
+      btn.type = 'button'; btn.className = 'sfhl-toast-act'; btn.textContent = action.label || 'OK';
+      btn.onclick = () => { el.remove(); if (_toastEl === el) _toastEl = null; try { action.fn(); } catch (e) { logErr('Toast-Aktion', e); } };
       el.appendChild(btn);
-      dur = Math.max(dur, 5000);
-    }
+      dur = Math.max(dur, 6000);
+    } else dur = Math.max(dur, 1500 + msg.length * 45); // lange Hinweise länger zeigen
     document.documentElement.appendChild(el);
     _toastEl = el;
     requestAnimationFrame(()=>requestAnimationFrame(()=>el.classList.add('vis')));
     setTimeout(()=>{el.classList.remove('vis');setTimeout(()=>{el.remove();if(_toastEl===el)_toastEl=null;},350);},dur);
   }
 
-
-
-  // ===== HTML → Plaintext (für SF-Felder die kein insertHTML unterstützen) =====
-  function htmlToPlain(html) {
-    return html
-      .replace(/<br\s*\/?>/gi, '\n')
-      .replace(/<\/p>/gi, '\n').replace(/<\/div>/gi, '\n')
-      .replace(/<\/li>/gi, '\n').replace(/<li[^>]*>/gi, '• ')
-      .replace(/<[^>]+>/g, '')
-      .replace(/&amp;/g,'&').replace(/&lt;/g,'<').replace(/&gt;/g,'>').replace(/&nbsp;/g,' ')
-      .replace(/\n{3,}/g,'\n\n').trim();
+  // ===== Einheitlicher Dialog (ersetzt prompt/confirm) =====
+  // fields: [{key,label,type:text|textarea|select|checkbox|datetime-local,value,options,hint,required,disabled}]
+  // buttons: [{label,value,primary,danger}]. Ergebnis: { btn, values } oder null bei Abbruch.
+  function dlg({ title, html = '', fields = [], buttons = [{ label: 'OK', value: 'ok', primary: true }], cancel = 'Abbrechen' }) {
+    return new Promise(resolve => {
+      document.querySelector('.sfhl-modal-ov')?._close(null);
+      const back = document.activeElement;
+      const ov = document.createElement('div'); ov.className = 'sfhl-modal-ov';
+      const fh = fields.map((f, i) => {
+        const id = 'sfhl-f' + i, dis = f.disabled ? ' disabled' : '';
+        if (f.type === 'checkbox') return `<label class="sfhl-f-check"><input type="checkbox" id="${id}"${f.value ? ' checked' : ''}${dis}><span>${escH(f.label)}${f.hint ? `<small>${escH(f.hint)}</small>` : ''}</span></label>`;
+        const inp = f.type === 'textarea' ? `<textarea id="${id}" rows="6">${escH(f.value || '')}</textarea>`
+          : f.type === 'select' ? `<select id="${id}">${f.options.map(o => { const [v, l] = Array.isArray(o) ? o : [o, o]; return `<option value="${escH(v)}"${v === f.value ? ' selected' : ''}>${escH(l)}</option>`; }).join('')}</select>`
+          : `<input type="${f.type || 'text'}" id="${id}" value="${escH(f.value || '')}" autocomplete="off">`;
+        return `<div class="sfhl-f"><label for="${id}">${escH(f.label)}</label>${inp}${f.hint ? `<small>${escH(f.hint)}</small>` : ''}</div>`;
+      }).join('');
+      ov.innerHTML = `<div class="sfhl-modal" role="dialog" aria-modal="true" aria-label="${escH(title)}"><h3>${escH(title)}</h3><div class="sfhl-modal-body">${html}${fh}</div><div class="sfhl-modal-acts">${cancel ? `<button type="button" class="sfhl-btn-sm sfhl-m-cancel">${escH(cancel)}</button>` : ''}${buttons.map((b, i) => `<button type="button" class="sfhl-btn-sm ${b.danger ? 'sfhl-btn-danger' : b.primary ? 'sfhl-btn-primary' : ''}" data-b="${i}">${escH(b.label)}</button>`).join('')}</div></div>`;
+      const close = res => { if (!ov.isConnected) return; ov.remove(); try { back?.focus?.({ preventScroll: true }); } catch { /* Element weg */ } resolve(res); };
+      const submit = b => {
+        const values = {};
+        for (let i = 0; i < fields.length; i++) {
+          const el = ov.querySelector('#sfhl-f' + i), f = fields[i];
+          values[f.key] = f.type === 'checkbox' ? el.checked : el.value.trim();
+          if (f.required && !values[f.key]) { el.focus(); el.classList.add('sfhl-invalid'); return; }
+        }
+        close({ btn: b.value, values });
+      };
+      ov._close = close;
+      ov._enter = () => submit(buttons.find(b => b.primary) || buttons[0]);
+      ov.addEventListener('click', e => {
+        if (e.target === ov || e.target.closest('.sfhl-m-cancel')) { close(null); return; }
+        const b = e.target.closest('[data-b]'); if (b) submit(buttons[+b.dataset.b]);
+      });
+      document.documentElement.appendChild(ov);
+      const first = ov.querySelector('.sfhl-modal-body input:not([type=checkbox]),.sfhl-modal-body textarea,.sfhl-modal-body select') || ov.querySelector('.sfhl-btn-primary') || ov.querySelector('.sfhl-m-cancel');
+      first.focus(); if (first.select) first.select();
+    });
   }
+  const askText = async (title, label, value = '', extra = {}) => (await dlg({ title, fields: [{ key: 'v', label, value, required: true, ...extra }] }))?.values.v || '';
+  const askConfirm = async (title, text, label = 'OK', danger = false) => !!(await dlg({ title, html: `<p>${escH(text)}</p>`, buttons: [{ label, value: 1, primary: !danger, danger }] }));
+
+  // ===== HTML → Klartext (für Felder ohne Formatierung, Kopieren, Vorschauzeilen) =====
+  function htmlToText(html) {
+    const root = new DOMParser().parseFromString(flattenBlocks(html, { lists: false }), 'text/html').body;
+    let out = '';
+    (function walk(n) {
+      if (n.nodeType === 3) { out += n.nodeValue; return; }
+      if (n.nodeType !== 1) return;
+      if (n.tagName === 'BR') { out += '\n'; return; }
+      const from = out.length;
+      n.childNodes.forEach(walk);
+      if (n.tagName === 'A') {
+        const href = n.getAttribute('href') || '', label = out.slice(from);
+        if (/^https?:/i.test(href) && !label.includes(href)) out += ': ' + href;
+      }
+    })(root);
+    return out.replace(/\u00a0/g, ' ');
+  }
+  function htmlToPlain(html) { return htmlToText(html).trim(); }
 
   // ===== Placeholder resolution =====
   // FIX #2: Shadow-DOM-Traversal per iterativer Queue statt O(n²) querySelectorAll('*')
   // SF Lightning rendert ALLES in Shadow Roots → normales querySelector findet nichts.
+  // Während eines Lesevorgangs (withRootCache) wird die teure Suche nur einmal gemacht.
+  let _rootsCache = null;
+  function withRootCache(fn) {
+    if (_rootsCache) return fn();
+    _rootsCache = new Map();
+    try { return fn(); } finally { _rootsCache = null; }
+  }
   function _collectShadowRoots(root) {
+    if (!_rootsCache) return _scanShadowRoots(root);
+    if (!_rootsCache.has(root)) _rootsCache.set(root, _scanShadowRoots(root));
+    return _rootsCache.get(root);
+  }
+  function _scanShadowRoots(root) {
     const roots = [root];
     try {
       const withShadow = root.querySelectorAll ? Array.from(root.querySelectorAll('*')).filter(e => e.shadowRoot) : [];
-      for (const el of withShadow) roots.push(..._collectShadowRoots(el.shadowRoot));
+      for (const el of withShadow) roots.push(..._scanShadowRoots(el.shadowRoot));
     } catch {}
     return roots;
   }
@@ -396,6 +577,19 @@
     return out.replace(/\s+/g, ' ').trim();
   }
 
+  // Nur genaue oder am Anfang passende Bezeichnungen zählen. Kurze Wörter wie „Ort" müssen als
+  // ganzes Wort stehen („Support Level" enthält „ort"!). Mitten im Text nur bei eindeutigen Begriffen.
+  const LOOSE_LABELS = new Set(['seriennummer', 'arbeitsauftrag', 'telefon', 'serial number', 'work order', 'customer number']);
+  function labelRank(text, labels) {
+    let best = 0;
+    for (const l of labels) {
+      if (text === l) return 3;
+      if (text.startsWith(l) && (l.length > 4 || !/[a-zäöüß0-9]/.test(text.charAt(l.length)))) best = Math.max(best, 2);
+      else if (LOOSE_LABELS.has(l) && (' ' + text + ' ').includes(' ' + l + ' ')) best = Math.max(best, 1);
+    }
+    return best;
+  }
+  function labelText(el) { return (el.textContent || '').replace(/\s+/g, ' ').replace(/^[*\s]+|[:*\s]+$/g, '').toLowerCase(); }
   function readSFField(labelTexts, excludeLabels) {
     try {
       const lowLabels = labelTexts.map(l => l.toLowerCase());
@@ -418,12 +612,9 @@
           ? deepQuery(ctr.shadowRoot, LBL_SEL)
           : ctr.querySelector(LBL_SEL);
         if (!lbl) continue;
-        const t = (lbl.textContent || '').trim().toLowerCase();
+        const t = labelText(lbl);
         if (!t || isExcluded(t)) continue;
-        let rank = 0;
-        if (lowLabels.includes(t)) rank = 3;
-        else if (lowLabels.some(l => t.startsWith(l))) rank = 2;
-        else if (lowLabels.some(l => t.includes(l))) rank = 1;
+        const rank = labelRank(t, lowLabels);
         if (!rank) continue;
 
         // 1. Versuch: spezifisches Value-Element finden
@@ -452,9 +643,9 @@
       const allLabels = deepQueryAll(document, 'span,dt,label,.slds-form-element__label,.slds-text-title');
       for (const lbl of allLabels) {
         if (!isVisibleEl(lbl)) continue; // v4.5.3: inaktive Konsolen-Tabs überspringen
-        const t = (lbl.textContent || '').trim().toLowerCase();
+        const t = labelText(lbl);
         if (!t || t.length > 50 || isExcluded(t)) continue;
-        if (!lowLabels.some(l => t === l || t.startsWith(l))) continue;
+        if (labelRank(t, lowLabels) < 2) continue;
         const parent = lbl.parentElement;
         if (!parent) continue;
         let sib = lbl.nextElementSibling;
@@ -469,7 +660,7 @@
           if (v && v !== t && v.length < 200) return v;
         }
       }
-    } catch {}
+    } catch (e) { logErr('Feld lesen', e); }
     return '';
   }
 
@@ -503,6 +694,7 @@
     if (!s) return false;
     const v = s.trim();
     if (v.length < 2 || v.length > 100) return false;
+    if (/\b(GmbH|gGmbH|AG|KG|KGaA|OHG|SE|UG|LLC|Ltd|Inc|Corp|SARL|BV|NV)\b|\be\.\s?V\./.test(v)) return false; // Firma, keine Person
     if (!/^[A-Za-zÄÖÜäöüßéèàâêîôûÉÈÀÂÊÎÔÛñÑçÇ]/.test(v)) return false;
     if (!/[A-Za-zÄÖÜäöüß]{2,}/.test(v)) return false;
     const lower = v.toLowerCase();
@@ -563,7 +755,9 @@
   // der inaktive ist nur per CSS/aria versteckt, nicht entfernt. Ohne diesen Filter greift
   // die Feldsuche den ERSTEN DOM-Treffer, evtl. aus einem inaktiven Tab → falscher Kontakt
   // (z.B. Anrede aus dem vorherigen Tab). Nur sichtbare Elemente des aktiven Tabs zählen.
+  const OWN_UI = '.sfhl-panel,.sfhl-dropdown,.sfhl-modal-ov,.sfhl-toast,.sfhl-snip-prev,.sfhl-doku-pop,.sfhl-ph-picker,.sfhl-legend';
   function isVisibleEl(el) {
+    if (el.closest && el.closest(OWN_UI)) return false; // nie die eigene Oberfläche als Case-Daten lesen
     try {
       if (!el) return false;
       // aria-hidden-Vorfahr (inaktiver Konsolen-Tab) — shadow-übergreifend hochlaufen
@@ -788,38 +982,55 @@
   // DOM-Scraping liefert Salutation/LastName nicht zuverlässig, da diese Felder
   // nicht im Case-Page-Layout sind. Die UI API funktioniert mit Lightning-Session-Cookies
   // (same-origin) ohne extra Bearer-Token.
-  let _contactApiCache = null;
-  let _contactApiCacheId = null;
-  let _contactApiFetching = false;
+  let _contactCache = null;       // { contactId, caseId, data }
+  let _contactFetch = null;       // laufender Abruf (Promise)
   let _contactApiDisabled = false; // Circuit-Breaker: nach 3 Fehlern abschalten
   let _contactApiFailCount = 0;
+  const id15 = id => String(id || '').slice(0, 15);
 
-  function extractContactId() {
+  // Nur Links im sichtbaren Konsolen-Tab zählen, sonst landet ein anderer Kunde in der Anrede.
+  function findRecordId(type) {
+    const pre = type === 'Contact' ? '003' : '500', sel = `a[href*="/${type}/"],a[href*="/r/${pre}"]`;
+    const rx = new RegExp('/(?:' + type + '/([a-zA-Z0-9]{15,18})|r/(' + pre + '[a-zA-Z0-9]{12,15}))(?:/|$|\\?)');
     try {
-      const links = deepQueryAll(document, 'a[href*="/lightning/r/Contact/"], a[href*="/r/Contact/"]');
-      for (const a of links) {
-        const href = a.getAttribute('href') || '';
-        const m = href.match(/\/Contact\/([a-zA-Z0-9]{15,18})\//);
-        if (m) return m[1];
+      if (type === 'Contact') {
+        for (const f of deepQueryAll(document, 'lightning-output-field[field-name="ContactId"],records-record-layout-output-field[field-name="ContactId"]')) {
+          if (!isVisibleEl(f)) continue;
+          const a = deepQuery(f.shadowRoot || f, sel);
+          const m = a && (a.getAttribute('href') || '').match(rx);
+          if (m) return m[1] || m[2];
+        }
       }
-    } catch {}
+      for (const a of deepQueryAll(document, sel)) {
+        const m = (a.getAttribute('href') || '').match(rx);
+        if (m && isVisibleEl(a) && !isInsideNavigation(a)) return m[1] || m[2];
+      }
+    } catch (e) { logErr('Datensatz-ID', e); }
     return null;
   }
-
-  // Versucht, die Case-ID aus der URL zu lesen (z.B. WorkOrder zeigt nicht direkt Contact)
-  function extractCaseIdFromPage() {
-    try {
-      // Case-Link im DOM
-      const links = deepQueryAll(document, 'a[href*="/lightning/r/Case/"]');
-      for (const a of links) {
-        const m = (a.getAttribute('href') || '').match(/\/Case\/([a-zA-Z0-9]{15,18})\//);
-        if (m) return m[1];
-      }
-      // URL selbst (falls direkt auf Case-Seite)
-      const u = location.href.match(/\/lightning\/r\/Case\/([a-zA-Z0-9]{15,18})\//);
-      if (u) return u[1];
-    } catch {}
-    return null;
+  function recordFromUrl() {
+    const m = location.href.match(/\/lightning\/r\/(\w+)\/([a-zA-Z0-9]{15,18})(?:\/|$|\?)/);
+    if (m) return { type: m[1], id: m[2] };
+    const s = location.href.match(/\/lightning\/r\/([a-zA-Z0-9]{15,18})(?:\/|$|\?)/);
+    return s ? { type: s[1].startsWith('500') ? 'Case' : 'Record', id: s[1] } : null;
+  }
+  function currentCaseId() {
+    const r = recordFromUrl();
+    if (r && r.type === 'Case') return r.id;
+    return r ? findRecordId('Case') : null; // auf Listen gibt es keinen „aktuellen" Case
+  }
+  function contactContext() {
+    const r = recordFromUrl();
+    if (r && (r.type === 'Contact' || r.id.startsWith('003'))) return { contactId: r.id, caseId: null };
+    return withRootCache(() => ({ contactId: findRecordId('Contact'), caseId: currentCaseId() }));
+  }
+  // Gemerkte Kontaktdaten nur verwenden, wenn sie noch zum offenen Datensatz gehören.
+  function currentContact(ctx = contactContext()) {
+    const c = _contactCache; if (!c) return null;
+    // Der Case selbst nennt seinen Kontakt. Andere Kontakt-Links auf der Seite zählen dann nicht.
+    if (c.viaCase && ctx.caseId && id15(ctx.caseId) === id15(c.caseId) && (Date.now() - c.at < 120000 || !ctx.contactId || id15(ctx.contactId) === id15(c.contactId))) return c.data;
+    if (ctx.contactId) return id15(ctx.contactId) === id15(c.contactId) ? c.data : null;
+    return ctx.caseId && id15(ctx.caseId) === id15(c.caseId) ? c.data : null;
   }
 
   async function fetchUiApiRecord(recordId, fieldList) {
@@ -849,51 +1060,39 @@
     return await resp.json();
   }
 
-  async function prefetchContactApi() {
-    if (_contactApiFetching || _contactApiDisabled) return;
-    let contactId = extractContactId();
-
-    // Falls kein direkter Contact-Link sichtbar ist (z.B. auf WorkOrder),
-    // erst Case laden, dort ContactId rausziehen
-    if (!contactId) {
-      const caseId = extractCaseIdFromPage();
-      if (!caseId) return;
-      if (caseId === _contactApiCacheId && _contactApiCache) return;
-      _contactApiFetching = true;
-      try {
-        const caseData = await fetchUiApiRecord(caseId, ['Case.ContactId']);
-        contactId = caseData?.fields?.ContactId?.value || null;
-      } catch (e) { console.warn('[SFHL] Case-Lookup fehlgeschlagen:', e); }
-      if (!contactId) { _contactApiFetching = false; return; }
-    } else {
-      if (contactId === _contactApiCacheId && _contactApiCache) return;
-      _contactApiFetching = true;
-    }
-
-    try {
-      const data = await fetchUiApiRecord(contactId, [
-        'Contact.Salutation','Contact.FirstName','Contact.LastName',
-        'Contact.Name','Contact.Phone','Contact.MobilePhone'
-      ]);
-      if (data?.fields) {
-        const f = data.fields;
-        _contactApiCache = {
-          Salutation:  f.Salutation?.value  || '',
-          FirstName:   f.FirstName?.value   || '',
-          LastName:    f.LastName?.value    || '',
-          Name:        f.Name?.value        || '',
-          Phone:       f.Phone?.value       || '',
-          MobilePhone: f.MobilePhone?.value || ''
-        };
-        _contactApiCacheId = contactId;
-        // FIX v4.6.4 (Datenschutz): nur die Record-Id loggen — Name/Telefon gehören
-        // nicht in die Browser-Konsole (bleibt dort auch nach Navigation lesbar).
-        console.log('[SFHL] Contact via UI API geladen (Id: ' + contactId + ')');
+  function prefetchContactApi() {
+    if (_contactApiDisabled) return Promise.resolve();
+    if (_contactFetch) return _contactFetch;
+    const ctx = contactContext();
+    if ((!ctx.contactId && !ctx.caseId) || currentContact(ctx)) return Promise.resolve();
+    _contactFetch = loadContact(ctx)
+      .catch(e => logErr('Kontakt laden', e))
+      .then(() => {
+        _contactFetch = null;
+        // Wurde inzwischen gewechselt? Dann gleich den richtigen Kontakt holen.
+        const now = contactContext();
+        if (id15(now.contactId) !== id15(ctx.contactId) || id15(now.caseId) !== id15(ctx.caseId)) return prefetchContactApi();
+      });
+    return _contactFetch;
+  }
+  async function loadContact({ contactId, caseId }) {
+    const FIELDS = ['Salutation', 'FirstName', 'LastName', 'Name', 'Phone', 'MobilePhone'];
+    const fetchContact = id => fetchUiApiRecord(id, FIELDS.map(f => 'Contact.' + f)).catch(() => null);
+    let viaCase = false, early = null;
+    if (caseId) {
+      early = contactId && fetchContact(contactId); // gleichzeitig abfragen, meist ist es derselbe Kontakt
+      const c = await fetchUiApiRecord(caseId, ['Case.ContactId']).catch(() => null);
+      if (c?.fields?.ContactId) { // Wert null = Case ohne Kontakt
+        if (id15(c.fields.ContactId.value) !== id15(contactId)) early = null;
+        contactId = c.fields.ContactId.value; viaCase = true;
       }
-    } catch (e) {
-      console.warn('[SFHL] Contact-Fetch Exception:', e);
     }
-    _contactApiFetching = false;
+    if (!contactId) { _contactCache = null; return; }
+    const f = (await (early || fetchContact(contactId)))?.fields;
+    if (!f) return;
+    const data = {};
+    for (const k of FIELDS) data[k] = f[k]?.value || '';
+    _contactCache = { contactId, caseId, viaCase, at: Date.now(), data }; // nur im Arbeitsspeicher, nie protokollieren
   }
 
   const _prefetchContactDebounced = debounce(prefetchContactApi, 600);
@@ -928,139 +1127,110 @@
     return { salutation: salutation.trim(), firstName, lastName };
   }
 
-  function resolvePlaceholders(text, meta) {
-    const _origForMeta = String(text || ''); // Feature 1 (v4.4.0): Quelltext für Leer-Prüfung kritischer Platzhalter
-    const now = new Date();
-    const pad = n => String(n).padStart(2,'0');
-    const dateStr = `${pad(now.getDate())}.${pad(now.getMonth()+1)}.${now.getFullYear()}`;
-    const timeStr = `${pad(now.getHours())}:${pad(now.getMinutes())}`;
-    // Case-Nummer: Seitentitel > DOM
-    let caseNum = '';
-    { const tm = document.title.match(/\b(\d{5,9})\b/); if (tm) caseNum = tm[1]; }
-    if (!caseNum) deepQueryAll(document,'lightning-formatted-text').forEach(n=>{
-      if(caseNum||!isVisibleEl(n))return; const v=n.textContent.trim(); if(/^\d{5,9}$/.test(v)) caseNum=v;
-    });
-
-    // Alle Felder via DOM-Suche (Shadow-DOM-durchdringend)
-    const betreff    = readSubject();
-    const seriennr   = readSFField(['seriennummer','serial number']);
-    const arbeitsauf = readSFField(['arbeitsauftrag','work order']);
-    const techniker  = readSFField(['kommunikation','techniker','communication owner'], ['kommunikationssprache']);
-    const loesung    = '';
-    const produkt    = readSFField(['produkt','product','device type','gerätetyp']);
-    // Priorität: API > Contact-Details-Section > generisches DOM-Scraping > Namens-Parser
-    const _api       = _contactApiCache;
-    const _section   = !_api ? readContactFromDetailsSection() : null;
-    const _src       = _api || _section;
-    // v4.5.0: Titelunabhängiger Fallback. Findet findContactDetailsSection() die Karte
-    // nicht (Titel ≠ "Kontaktdetails"), den Kontakt-Anzeigenamen direkt aus dem "Name"-Feld
-    // lesen. Das enthält die Anrede ("Frau Elham Abohamzeh") und ist dank Slot-Auflösung in
-    // getDeepText jetzt lesbar; parseContactName zerlegt daraus Anrede + Nachname.
-    let kontakt      = (_src && _src.Name) || readContactName();
-    if (!kontakt) { const _nm = readSFField(['kontaktname','contact name','name']); if (isLikelyPersonName(_nm)) kontakt = _nm; }
-    const _parsed    = !_src && kontakt ? parseContactName(kontakt) : null;
-    // FIX #4: console.log entfernt
-    // v4.5.0: generische readSFField-Fallbacks für Name/Anrede gegen UI-Müll absichern
-    // (z.B. "50× bearbeiten" aus einem Related-List-Zähler). Nur validierte Werte zulassen.
-    const _validName = v => isLikelyPersonName(v) ? v : '';
-    const anrede     = (_src && _src.Salutation)   || _validName(readSFField(['anrede','salutation'])) || (_parsed?.salutation || '');
-    const nachname   = (_src && _src.LastName)     || _validName(readSFField(['nachname','last name'])) || (_parsed?.lastName || '');
-    const vorname    = (_src && _src.FirstName)    || (_parsed?.firstName || (kontakt ? kontakt.split(' ').slice(0, -1).join(' ') : ''));
-    const telefon    = (_src && _src.Phone)        || readSFField(['telefon','phone']);
-    const mobil      = (_src && _src.MobilePhone)  || readSFField(['mobil','mobile']);
-    // API-Daten für nächsten Aufruf vorab laden (nicht-blockierend)
-    _prefetchContactDebounced();
-    const firma      = readSFField(['account','firma','account name']);
-    const kunde      = firma;
-    const vertrieb   = readSFField(['vertrieb','innendienst','internal sales']);
-    const kundennr   = readSFField(['kundennr','sap','customer number']);
-    const strasse    = readSFField(['straße','strasse','street','anschrift']);
-    const ort        = readSFField(['ort','city','stadt']);
-    // {!SF.MergeField} → alle via DOM aufgelöst
-    // v4.5.1: Leere {!…}-Felder NIE mehr als rohe Merge-Syntax in die Mail schreiben,
-    // sondern als lesbaren [Platzhalter]. Anrede/Nachname/Kontakt bleiben leer ('') —
-    // dafür greift das Sicherheitsnetz (Warn-Toast), '[Anrede]' o.Ä. will man nicht im Text.
-    // FIX v4.6.4 (Bug 3): Werte als Funktion übergeben — sonst interpretiert .replace()
-    // "$&", "$'" usw. in gescrapten Feldwerten als Ersetzungsmuster.
-    const _rep = v => () => v;
-    text = text
-      .replace(/\{!Case\.CaseNumber\}/gi,                    _rep(caseNum    || '[Case-Nr.]'))
-      .replace(/\{!Case\.Subject\}/gi,                       _rep(betreff    || '[Betreff]'))
-      .replace(/\{!Case\.Serial_number__c\}/gi,              _rep(seriennr   || '[Seriennr.]'))
-      .replace(/\{!Case\.Work_Order__c\}/gi,                 _rep(arbeitsauf || '[Arbeitsauftrag]'))
-      .replace(/\{!Case\.Communication_Owner__c\}/gi,        _rep(techniker  || '[Techniker]'))
-      .replace(/\{!Case\.Solution_Steps__c\}/gi,             _rep(loesung    || '[Lösungstext]'))
-      .replace(/\{!Contact\.Salutation\}/gi,                 _rep(anrede     || ''))
-      .replace(/\{!Contact\.LastName\}/gi,                   _rep(nachname   || ''))
-      .replace(/\{!Contact\.Name\}/gi,                       _rep(kontakt    || ''))
-      .replace(/\{!Contact\.PhoneFormula__c\}/gi,            _rep(telefon    || '[Telefon]'))
-      .replace(/\{!Contact\.MobilePhone\}/gi,                _rep(mobil      || '[Mobil]'))
-      .replace(/\{!User\.Name\}/gi,                          _rep(loadUname()||'[Name]'))
-      .replace(/\{!Today\}/gi,                               _rep(dateStr))
-      .replace(/\{!Account\.Internal_Sales_Engineer__c\}/gi, _rep(vertrieb   || '[Vertrieb ASP]'))
-      .replace(/\{!Account\.SAPAccountID__c\}/gi,            _rep(kundennr   || '[Kundennr.]'))
-      .replace(/\{!Account\.FTXTAccountName__c\}/gi,         _rep(firma      || '[Firma]'))
-      .replace(/\{!Account\.Street__c\}/gi,                  _rep(strasse    || '[Straße]'))
-      .replace(/\{!Account\.City__c\}/gi,                    _rep(ort        || '[Ort]'));
-
-    // Eingabe-Variablen auflösen (#45): {eingabe:Beschriftung} → fragt Nutzer
-    // WICHTIG: Diese Auflösung passiert erst beim Einfügen (nicht in der Vorschau)
-    text = text.replace(/\{eingabe:([^}]+)\}/gi, (_, label) => {
-      const val = prompt(label + ':');
-      return val !== null ? val : '{eingabe:' + label + '}';
-    });
-
-    // Feature 1 (v4.4.0): Platzhalter-Sicherheitsnetz — kritische Kontaktfelder sammeln,
-    // die im Quelltext stehen, aber leer aufgelöst werden (nicht-blockierender Warn-Toast in insertSnippet).
-    if (meta && typeof meta === 'object') {
-      meta.empty = meta.empty || [];
-      const _crit = [
-        { re:/\{anrede\}|\{!Contact\.Salutation\}/i, val:anrede,   label:'Anrede' },
-        { re:/\{nachname\}|\{!Contact\.LastName\}/i,  val:nachname,  label:'Nachname' },
-        { re:/\{kontakt\}|\{!Contact\.Name\}/i,       val:kontakt,   label:'Kontaktname' },
-      ];
-      for (const c of _crit) {
-        if (c.re.test(_origForMeta) && !String(c.val||'').trim() && !meta.empty.includes(c.label)) meta.empty.push(c.label);
-      }
+  // Liest die Werte des offenen Cases, jedes Feld erst bei Bedarf (spart Suchläufe über die Seite).
+  function caseValues() {
+    const memo = {}, now = new Date(), pad = n => String(n).padStart(2, '0');
+    const lazy = {
+      datum: () => `${pad(now.getDate())}.${pad(now.getMonth() + 1)}.${now.getFullYear()}`,
+      uhrzeit: () => `${pad(now.getHours())}:${pad(now.getMinutes())}`,
+      name: () => loadUname(),
+      case: () => {
+        const tm = document.title.match(/\b(\d{5,9})\b/); if (tm) return tm[1];
+        for (const n of deepQueryAll(document, 'lightning-formatted-text')) {
+          const v = n.textContent.trim(); if (/^\d{5,9}$/.test(v) && isVisibleEl(n)) return v;
+        }
+        return '';
+      },
+      betreff: () => readSubject(),
+      _src: () => currentContact() || readContactFromDetailsSection(),
+      kontakt: () => {
+        const s = get('_src'); if (s && s.Name) return s.Name;
+        const n = readContactName(); if (n) return n;
+        const nm = readSFField(['kontaktname', 'contact name']); if (isLikelyPersonName(nm)) return nm;
+        const any = readSFField(['name']); // „Name" kann auch die Firma sein, daher nur mit Anrede davor
+        return isLikelyPersonName(any) && parseContactName(any).salutation ? any : '';
+      },
+      _parsed: () => parseContactName(get('kontakt')),
+      anrede: () => (get('_src') || {}).Salutation || get('_parsed').salutation || (v => /^(herrn?|frau|mr|mrs|ms|mx|dr|prof)\b/i.test(v) ? v : '')(readSFField(['anrede', 'salutation'])),
+      nachname: () => (get('_src') || {}).LastName || get('_parsed').lastName || person(['nachname', 'last name']),
+      telefon: () => (get('_src') || {}).Phone || readField('telefon'),
+      mobil: () => (get('_src') || {}).MobilePhone || readField('mobil'),
+    };
+    const person = labels => { const v = readSFField(labels); return isLikelyPersonName(v) ? v : ''; };
+    const get = k => {
+      if (!(k in memo)) memo[k] = withRootCache(() => (lazy[k] ? lazy[k]() : FIELD_DEFAULTS[k] ? readField(k) : ''));
+      return memo[k];
+    };
+    return get;
+  }
+  const PH_EMPTY = { name: '[Name]', case: '[Case-Nr.]', betreff: '[Betreff]', nachname: '[Name]', kontakt: '[Kontakt]', kunde: '[Kunde]', produkt: '[Produkt]', seriennummer: '[Seriennr.]', telefon: '[Telefon]', mobil: '[Mobil]', arbeitsauftrag: '[Arbeitsauftrag]', vertrieb: '[Vertrieb ASP]', techniker: '[Techniker]', kundennr: '[Kundennr.]', firma: '[Firma]', strasse: '[Straße]', ort: '[Ort]', loesung: '[Lösungstext]' };
+  const PH_MERGE = {
+    'case.casenumber': 'case', 'case.subject': 'betreff', 'case.serial_number__c': 'seriennummer', 'case.work_order__c': 'arbeitsauftrag',
+    'case.communication_owner__c': 'techniker', 'case.solution_steps__c': 'loesung', 'contact.salutation': 'anrede', 'contact.lastname': 'nachname',
+    'contact.name': 'kontakt', 'contact.phoneformula__c': 'telefon', 'contact.phone': 'telefon', 'contact.mobilephone': 'mobil', 'user.name': 'name', 'today': 'datum',
+    'account.name': 'firma', 'account.internal_sales_engineer__c': 'vertrieb', 'account.sapaccountid__c': 'kundennr', 'account.ftxtaccountname__c': 'firma',
+    'account.street__c': 'strasse', 'account.city__c': 'ort',
+  };
+  const PH_SAL = '(?:\\{anrede\\}|\\{!Contact\\.Salutation\\})', PH_LAST = '(?:\\{nachname\\}|\\{!Contact\\.LastName\\})';
+  function salutationFor(sal, lang) {
+    if (lang === 'en') {
+      if (/\b(dr|prof)\b/i.test(sal)) return sal.replace(/\b(herr|frau|mr|mrs|ms)\b\.?\s*/gi, '').trim();
+      return sal.replace(/\bherr\b/i, 'Mr.').replace(/\bfrau\b/i, 'Ms.');
     }
+    return sal.replace(/\bmr\b\.?/i, 'Herr').replace(/\b(mrs|ms)\b\.?/i, 'Frau');
+  }
 
-    return text
-      .replace(/\{name\}/gi,          _rep(loadUname() || '[Name]'))
-      .replace(/\{datum\}/gi,          _rep(dateStr))
-      .replace(/\{uhrzeit\}/gi,        _rep(timeStr))
-      .replace(/\{case\}/gi,           _rep(caseNum      || '[Case-Nr.]'))
-      .replace(/\{betreff\}/gi,        _rep(betreff      || '[Betreff]'))
-      .replace(/\{anrede\}/gi,         _rep(anrede       || ''))
-      .replace(/\{nachname\}/gi,       _rep(nachname     || '[Name]'))
-      .replace(/\{kontakt\}/gi,        _rep(kontakt      || '[Kontakt]'))
-      .replace(/\{kunde\}/gi,          _rep(kunde        || '[Kunde]'))
-      .replace(/\{produkt\}/gi,        _rep(produkt      || '[Produkt]'))
-      .replace(/\{seriennummer\}/gi,   _rep(seriennr     || '[Seriennr.]'))
-      .replace(/\{telefon\}/gi,        _rep(telefon      || '[Telefon]'))
-      .replace(/\{mobil\}/gi,          _rep(mobil        || '[Mobil]'))
-      .replace(/\{arbeitsauftrag\}/gi, _rep(arbeitsauf   || '[Arbeitsauftrag]'))
-      .replace(/\{vertrieb\}/gi,       _rep(vertrieb     || '[Vertrieb ASP]'))
-      .replace(/\{techniker\}/gi,      _rep(techniker    || '[Techniker]'))
-      .replace(/\{kundennr\}/gi,       _rep(kundennr     || '[Kundennr.]'))
-      .replace(/\{firma\}/gi,          _rep(firma        || '[Firma]'))
-      .replace(/\{strasse\}/gi,        _rep(strasse      || '[Straße]'))
-      .replace(/\{ort\}/gi,            _rep(ort          || '[Ort]'))
-      .replace(/\{loesung\}/gi,        _rep('[Lösungstext]'));
+  // Ersetzt Platzhalter in HTML-Text. Feldwerte werden als reiner Text maskiert, damit z.B. ein
+  // Betreff mit „<E105>" vollständig ankommt. meta: { lang, inputs (Map), empty (Set) }.
+  function resolvePlaceholders(html, meta = {}) {
+    const get = caseValues(), lang = meta.lang || 'de', empty = meta.empty || new Set();
+    _prefetchContactDebounced();
+    // Anrede + Nachname als Paar: fehlt der Kontakt, entsteht eine neutrale Anrede statt „Guten Tag ,"
+    const ws = '(?:\\s|&nbsp;)';
+    html = html.replace(new RegExp(`(Sehr geehrter?(?:\\(r\\)|/r)?|Dear)?(${ws}*)${PH_SAL}${ws}+${PH_LAST}`, 'gi'), (_, lead, sp) => {
+      const sal = salutationFor(get('anrede'), lang), last = get('nachname');
+      if (last) return (lead || '') + sp + escH(sal ? sal + ' ' + last : get('kontakt') || last);
+      empty.add('Kontakt');
+      if (/^sehr/i.test(lead || '')) return 'Sehr geehrte Damen und Herren';
+      if (/^dear/i.test(lead || '')) return 'Dear Sir or Madam';
+      return lead || '';
+    });
+    const val = (key, merge) => {
+      let v = get(key === 'kunde' ? 'firma' : key);
+      if (key === 'anrede') v = salutationFor(v, lang);
+      if (v) return escH(v);
+      if (key === 'anrede' || key === 'nachname' || key === 'kontakt') {
+        empty.add('Kontakt');
+        if (merge || key === 'anrede') return '';
+      }
+      return PH_EMPTY[key] || '';
+    };
+    return html
+      .replace(/\{(?:eingabe|auswahl):[^{}]+\}/gi, m => { const k = inputKey(m); return meta.inputs && meta.inputs.has(k) ? escH(meta.inputs.get(k)) : m; })
+      .replace(/\{!([\w.]+)\}/g, (m, f) => { const k = PH_MERGE[f.toLowerCase()]; return k ? val(k, true) : m; })
+      .replace(/\{(\w+)\}/g, (m, k) => { k = k.toLowerCase(); return k in PH_EMPTY || k === 'datum' || k === 'uhrzeit' || k === 'anrede' ? val(k, false) : m; });
+  }
+
+  // {eingabe:Termin} und {auswahl:Telefon|Teams} bzw. {auswahl:Weg:Telefon|Teams}
+  function htmlDecode(s) { return new DOMParser().parseFromString(s, 'text/html').body.textContent || ''; }
+  function inputKey(m) { return htmlDecode(m).replace(/\s+/g, ' ').trim().toLowerCase(); }
+  function collectInputs(html) {
+    const seen = new Map();
+    for (const m of html.matchAll(/\{(eingabe|auswahl):([^{}]+)\}/gi)) {
+      const key = inputKey(m[0]); if (seen.has(key)) continue;
+      const raw = htmlDecode(m[2]).trim();
+      if (m[1].toLowerCase() === 'eingabe') { seen.set(key, { key, label: raw }); continue; }
+      const c = raw.indexOf(':');
+      seen.set(key, { key, label: c > 0 ? raw.slice(0, c).trim() : 'Auswahl', options: raw.slice(c + 1).split('|').map(s => s.trim()).filter(Boolean) });
+    }
+    return [...seen.values()];
   }
 
   // ===== Count matches for a term =====
   function countMatches(term) {
     if (!term) return 0;
-    const rows = getRows();
-    const needCols = term.includes('=');
-    let n = 0;
-    for (const row of rows) {
-      const cells = row.querySelectorAll('td');
-      let txt = '';
-      for (const c of cells) txt += ' ' + (c.innerText || c.textContent || '');
-      if (matchesRule(txt, term, needCols ? getRowCols(row) : null)) n++;
-    }
-    return n;
+    const read = rowReader(true);
+    return getRows().filter(row => { const x = read(row); return matchesRule(x.txt, term, x.cols); }).length;
   }
 
   // ===== Styles =====
@@ -1086,25 +1256,10 @@
     .sfhl-toast::before{font-size:14px;font-weight:700;line-height:1;flex-shrink:0}
     .sfhl-toast--info{background:#16325c} .sfhl-toast--info::before{content:'\\2139'}
     .sfhl-toast--success{background:#2e844a} .sfhl-toast--success::before{content:'\\2713'}
-    .sfhl-toast--error{background:#ba0517} .sfhl-toast--error::before{content:'\\26A0'}
     .sfhl-toast.has-action{pointer-events:auto;gap:12px}
     .sfhl-toast-act{border:1px solid rgba(255,255,255,.5);background:transparent;color:inherit;border-radius:.25rem;padding:3px 12px;font:600 12px/1.5 inherit;cursor:pointer;white-space:nowrap}
 
     /* Insert-Vorschau-Dialog (Feature 2, v4.4.0) */
-    .sfhl-ovl{position:fixed;inset:0;background:rgba(15,23,42,.55);z-index:2147483647;display:flex;align-items:center;justify-content:center;font:13px/1.45 -apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif}
-    .sfhl-dlg{background:#fff;color:#1a1a1a;width:min(560px,92vw);max-height:86vh;border-radius:12px;box-shadow:0 20px 60px rgba(0,0,0,.35);display:flex;flex-direction:column;overflow:hidden}
-    .sfhl-dlg-h{padding:14px 18px;font-size:14px;font-weight:600;border-bottom:1px solid #eef0f3;display:flex;align-items:center;gap:8px}
-    .sfhl-dlg-b{padding:16px 18px;overflow:auto}
-    .sfhl-dlg-f{padding:12px 18px;border-top:1px solid #eef0f3;display:flex;justify-content:flex-end;gap:8px}
-    .sfhl-dlg-fld{margin-bottom:12px}
-    .sfhl-dlg-fld label{display:block;font-size:11.5px;font-weight:600;color:#6b7280;margin-bottom:4px}
-    .sfhl-dlg-fld input,.sfhl-dlg-fld textarea{width:100%;box-sizing:border-box;padding:7px 10px;border:1px solid #e5e7eb;border-radius:6px;font-size:13px;font-family:inherit}
-    .sfhl-dlg-fld input:focus,.sfhl-dlg-fld textarea:focus{outline:none;border-color:#0176d3;box-shadow:0 0 0 2px rgba(1,118,211,.12)}
-    .sfhl-dlg-pv-l{font-size:11.5px;font-weight:600;color:#6b7280;margin:4px 0 6px}
-    .sfhl-dlg-pv{border:1px solid #e5e7eb;border-radius:8px;padding:12px;background:#f9fafb;max-height:34vh;overflow:auto;font-size:13px;line-height:1.5;word-break:break-word}
-    .sfhl-dlg-btn{border:none;border-radius:7px;padding:8px 16px;font-size:13px;font-weight:600;cursor:pointer}
-    .sfhl-dlg-btn--p{background:#0176d3;color:#fff} .sfhl-dlg-btn--p:hover{background:#014486}
-    .sfhl-dlg-btn--s{background:#f3f4f6;color:#374151} .sfhl-dlg-btn--s:hover{background:#e5e7eb}
     .sfhl-toast-act:hover{background:rgba(255,255,255,.18)}
 
     /* Trigger pill */
@@ -1114,8 +1269,8 @@
 
     /* Backdrop + Panel */
     .sfhl-backdrop{position:fixed;inset:0;z-index:2147483646;background:rgba(0,0,0,.08);opacity:0;pointer-events:none;transition:opacity .25s} .sfhl-backdrop.vis{opacity:1;pointer-events:auto}
-    .sfhl-panel{position:fixed;top:0;right:0;bottom:0;width:460px;min-width:340px;max-width:700px;background:#fff;z-index:2147483647;box-shadow:-8px 0 40px rgba(0,0,0,.12);transform:translateX(100%);transition:transform .28s cubic-bezier(.22,.68,0,1);display:flex;flex-direction:column;font:13px/1.45 -apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif;color:#1a1a1a}
-    .sfhl-panel.open{transform:translateX(0)} .sfhl-panel.resizing{transition:none;user-select:none}
+    .sfhl-panel{position:fixed;top:0;right:0;bottom:0;width:460px;min-width:340px;max-width:700px;background:#fff;z-index:2147483647;transform:translateX(100%);visibility:hidden;transition:transform .28s cubic-bezier(.22,.68,0,1),visibility 0s .28s;display:flex;flex-direction:column;font:13px/1.45 -apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif;color:#1a1a1a}
+    .sfhl-panel.open{transform:translateX(0);visibility:visible;transition-delay:0s;box-shadow:-8px 0 40px rgba(0,0,0,.12)} .sfhl-panel.resizing{transition:none;user-select:none}
     .sfhl-resize{position:absolute;left:-4px;top:0;bottom:0;width:8px;cursor:ew-resize;z-index:5}
     .sfhl-resize::after{content:'';position:absolute;left:3px;top:50%;transform:translateY(-50%);width:2px;height:40px;background:#d1d5db;border-radius:2px;opacity:.25;transition:opacity .15s,background .15s}
     .sfhl-resize:hover::after,.sfhl-panel.resizing .sfhl-resize::after{opacity:1;background:#0176d3}
@@ -1125,92 +1280,86 @@
     .sfhl-hdr-top{display:flex;align-items:center;justify-content:space-between;margin-bottom:8px}
     .sfhl-hdr-top h2{font-size:14px;font-weight:600;margin:0;color:#111}
     .sfhl-hdr-acts{display:flex;align-items:center;gap:2px}
-    .sfhl-ib{width:30px;height:30px;border-radius:6px;background:transparent;cursor:pointer;color:#6b7280;display:inline-flex;align-items:center;justify-content:center;transition:background .12s,color .12s;position:relative}
+    .sfhl-ib{width:30px;height:30px;border-radius:6px;background:transparent;cursor:pointer;color:#4b5563;display:inline-flex;align-items:center;justify-content:center;transition:background .12s,color .12s;position:relative}
     .sfhl-ib:hover{background:#f3f4f6;color:#111} .sfhl-ib svg{width:16px;height:16px;stroke:currentColor;fill:none;stroke-width:1.8;stroke-linecap:round;stroke-linejoin:round}
-    .sfhl-ib.sfhl-help-btn.active{background:#eef4ff;color:#0176d3}
-    .sfhl-ib.sfhl-settings-btn.active{background:#eef4ff;color:#0176d3}
+    .sfhl-ib.sfhl-help-btn.active{background:#eef4ff;color:#0b5cab}
+    .sfhl-ib.sfhl-settings-btn.active{background:#eef4ff;color:#0b5cab}
     .sfhl-tabs{display:flex;gap:0;margin:0 -16px;padding:0 16px}
-    .sfhl-tab{padding:8px 10px;font-size:12.5px;font-weight:500;color:#9ca3af;cursor:pointer;border-bottom:2px solid transparent;transition:color .12s,border-color .12s;white-space:nowrap;display:flex;align-items:center;gap:4px}
+    .sfhl-tab{padding:8px 10px;font-size:12.5px;font-weight:500;color:#5b6472;cursor:pointer;border-bottom:2px solid transparent;transition:color .12s,border-color .12s;white-space:nowrap;display:flex;align-items:center;gap:4px}
     .sfhl-tab svg{flex-shrink:0;opacity:.7;transition:opacity .12s} .sfhl-tab.active svg,.sfhl-tab:hover svg{opacity:1}
-    .sfhl-tab:hover{color:#374151} .sfhl-tab.active{color:#0176d3;border-bottom-color:#0176d3}
-    .sfhl-tab-badge{font-size:10px;font-weight:600;background:#e5e7eb;color:#6b7280;padding:0 5px;border-radius:99px;margin-left:4px}
-    .sfhl-tab.active .sfhl-tab-badge{background:#eef4ff;color:#0176d3}
+    .sfhl-tab:hover{color:#374151} .sfhl-tab.active{color:#0b5cab;border-bottom-color:#0176d3}
+    .sfhl-tab-badge{font-size:12px;font-weight:600;background:#e5e7eb;color:#4b5563;padding:0 5px;border-radius:99px;margin-left:4px}
+    .sfhl-tab.active .sfhl-tab-badge{background:#eef4ff;color:#0b5cab}
 
     /* Tab content */
     .sfhl-tab-content{display:none;flex:1;flex-direction:column;min-height:0;overflow:hidden}
     .sfhl-tab-content.active{display:flex}
 
     /* Overflow menu */
-    .sfhl-overflow{position:absolute;top:100%;right:0;margin-top:4px;background:#fff;border:1px solid #e5e7eb;border-radius:8px;box-shadow:0 8px 24px rgba(0,0,0,.12);min-width:160px;padding:4px;z-index:10;opacity:0;transform:translateY(-4px);pointer-events:none;transition:opacity .15s,transform .15s}
-    .sfhl-overflow.vis{opacity:1;transform:translateY(0);pointer-events:auto}
-    .sfhl-oi{display:flex;align-items:center;gap:8px;width:100%;padding:7px 10px;border:none;border-radius:5px;background:none;cursor:pointer;font-size:12.5px;color:#374151;text-align:left;transition:background .1s}
-    .sfhl-oi:hover{background:#f3f4f6} .sfhl-oi svg{width:14px;height:14px;stroke:currentColor;fill:none;stroke-width:1.8;stroke-linecap:round;stroke-linejoin:round;flex-shrink:0}
-    .sfhl-oi.danger{color:#dc2626} .sfhl-oi.danger:hover{background:#fef2f2}
-    .sfhl-overflow hr{border:none;border-top:1px solid #f3f4f6;margin:3px 0}
 
     /* Search bar (shared) */
     .sfhl-search{padding:8px 16px;border-bottom:1px solid #f3f4f6;flex-shrink:0;position:relative}
     .sfhl-search input{width:100%;padding:6px 28px 6px 30px;border:1px solid #e5e7eb;border-radius:6px;font-size:12px;background:#fff url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='14' height='14' viewBox='0 0 24 24' fill='none' stroke='%239ca3af' stroke-width='2' stroke-linecap='round'%3E%3Ccircle cx='11' cy='11' r='8'/%3E%3Cline x1='21' y1='21' x2='16.65' y2='16.65'/%3E%3C/svg%3E") 10px center no-repeat;transition:border-color .12s}
     .sfhl-search input:focus{outline:none;border-color:#0176d3;box-shadow:0 0 0 2px rgba(1,118,211,.1)}
-    .sfhl-search-clear{position:absolute;right:20px;top:50%;transform:translateY(-50%);cursor:pointer;color:#9ca3af;font-size:13px;width:18px;height:18px;display:none;align-items:center;justify-content:center;border-radius:50%;transition:background .12s,color .12s}
+    .sfhl-search-clear{position:absolute;right:20px;top:50%;transform:translateY(-50%);cursor:pointer;color:#5b6472;font-size:13px;width:24px;height:24px;display:none;align-items:center;justify-content:center;border-radius:50%;transition:background .12s,color .12s}
     .sfhl-search-clear:hover{background:#f3f4f6;color:#374151} .sfhl-search-clear.vis{display:flex}
 
     /* Rules tab styles */
-    .sfhl-colhdr{display:grid;grid-template-columns:20px 36px minmax(0,1fr) 28px auto;gap:4px;padding:6px 16px;font-size:10px;font-weight:600;color:#9ca3af;text-transform:uppercase;letter-spacing:.5px;border-bottom:1px solid #f3f4f6;flex-shrink:0}
+    .sfhl-colhdr{display:grid;grid-template-columns:20px 36px minmax(0,1fr) 28px 124px;gap:4px;padding:6px 16px;font-size:12px;font-weight:600;color:#5b6472;text-transform:uppercase;letter-spacing:.5px;border-bottom:1px solid #f3f4f6;flex-shrink:0}
     .sfhl-list{flex:1;overflow-y:auto;overflow-x:hidden;padding:2px 0;min-height:0}
     .sfhl-list::-webkit-scrollbar{width:4px} .sfhl-list::-webkit-scrollbar-thumb{background:#d1d5db;border-radius:4px}
-    .sfhl-row{display:grid;grid-template-columns:20px 36px minmax(0,1fr) 28px auto;gap:4px;padding:5px 16px;align-items:center;transition:background .12s;cursor:grab;border-left:3px solid transparent}
-    .sfhl-row:hover{background:#f9fafb} .sfhl-row.disabled{opacity:.45} .sfhl-row.disabled .sfhl-r-term{text-decoration:line-through;color:#9ca3af}
+    .sfhl-row{display:grid;grid-template-columns:20px 36px minmax(0,1fr) 28px 124px;gap:4px;padding:5px 16px;align-items:center;transition:background .12s;cursor:grab;border-left:3px solid transparent}
+    .sfhl-row:hover{background:#f9fafb} .sfhl-row.disabled{opacity:.7} .sfhl-row.disabled .sfhl-r-term{text-decoration:line-through;color:#5b6472}
     .sfhl-row.dragging{opacity:.3;background:#eef4ff} .sfhl-row.drag-over-top{border-top:2px solid #0176d3} .sfhl-row.drag-over-bot{border-bottom:2px solid #0176d3}
-    .sfhl-grip{color:#d1d5db;cursor:grab;display:flex;align-items:center;justify-content:center}
+    .sfhl-grip{color:#6b7280;cursor:grab;display:flex;align-items:center;justify-content:center}
     .sfhl-grip svg{width:14px;height:14px;stroke:currentColor;fill:none;stroke-width:2;stroke-linecap:round}
-    .sfhl-row:hover .sfhl-grip{color:#9ca3af}
+    .sfhl-row:hover .sfhl-grip{color:#5b6472}
     .sfhl-r-term{width:100%;padding:4px 8px;border:1px solid transparent;border-radius:5px;font-size:12.5px;background:transparent;color:#1a1a1a;transition:border-color .12s,background .12s;text-overflow:ellipsis}
     .sfhl-r-term:hover{border-color:#e5e7eb;background:#fff} .sfhl-r-term:focus{outline:none;border-color:#0176d3;background:#fff;box-shadow:0 0 0 2px rgba(1,118,211,.1)}
     .sfhl-sw{position:relative;width:24px;height:24px;border-radius:5px;cursor:pointer;overflow:visible;border:2px solid #fff;box-shadow:0 0 0 1px #e5e7eb;transition:box-shadow .12s,transform .1s;margin:0 auto}
     .sfhl-sw:hover{box-shadow:0 0 0 1px #90d0fe;transform:scale(1.1)}
     .sfhl-sw .sfhl-sw-fill{position:absolute;inset:0;border-radius:3px} .sfhl-sw input[type="color"]{position:absolute;opacity:0;width:0;height:0;pointer-events:none}
-    .sfhl-palette{position:fixed;background:#fff;border:1px solid #e5e7eb;border-radius:10px;box-shadow:0 8px 28px rgba(0,0,0,.14);padding:8px;z-index:2147483647;opacity:0;pointer-events:none;transition:opacity .12s;min-width:200px}
-    .sfhl-palette.vis{opacity:1;pointer-events:auto}
-    .sfhl-palette-label{font-size:10px;font-weight:600;color:#9ca3af;text-transform:uppercase;letter-spacing:.3px;margin-bottom:6px}
+    .sfhl-palette{position:fixed;background:#fff;border:1px solid #e5e7eb;border-radius:10px;box-shadow:0 8px 28px rgba(0,0,0,.14);padding:8px;z-index:2147483647;opacity:0;visibility:hidden;pointer-events:none;transition:opacity .12s;min-width:200px}
+    .sfhl-palette.vis{opacity:1;visibility:visible;pointer-events:auto}
+    .sfhl-palette-label{font-size:12px;font-weight:600;color:#5b6472;text-transform:uppercase;letter-spacing:.3px;margin-bottom:6px}
     .sfhl-palette-grid{display:grid;grid-template-columns:repeat(5,1fr);gap:4px;margin-bottom:8px;max-width:180px}
     .sfhl-preset{width:30px;height:30px;border-radius:6px;border:2px solid transparent;cursor:pointer;transition:border-color .1s,transform .1s;position:relative}
     .sfhl-preset:hover{transform:scale(1.12);border-color:#90d0fe} .sfhl-preset.active{border-color:#0176d3;box-shadow:0 0 0 1px #0176d3}
-    .sfhl-preset-name{position:absolute;bottom:-1px;left:50%;transform:translateX(-50%);font-size:7px;color:#9ca3af;white-space:nowrap;opacity:0;transition:opacity .1s;pointer-events:none}
+    .sfhl-preset-name{position:absolute;bottom:-1px;left:50%;transform:translateX(-50%);font-size:12px;color:#5b6472;white-space:nowrap;opacity:0;transition:opacity .1s;pointer-events:none}
     .sfhl-preset:hover .sfhl-preset-name{opacity:1}
-    .sfhl-palette-custom{display:flex;align-items:center;gap:6px;padding:6px 8px 2px;border-top:1px solid #f3f4f6;margin:0 -8px;cursor:pointer;font-size:11px;color:#6b7280;transition:color .1s}
-    .sfhl-palette-custom:hover{color:#0176d3} .sfhl-palette-custom svg{width:12px;height:12px;stroke:currentColor;fill:none;stroke-width:2}
-    .sfhl-row-acts{display:flex;gap:3px;align-items:center}
-    .sfhl-ra{height:22px;border:none;border-radius:4px;background:transparent;cursor:pointer;display:inline-flex;align-items:center;justify-content:center;gap:3px;transition:color .1s,background .1s;padding:0 5px;font-size:10.5px;font-weight:500;white-space:nowrap}
+    .sfhl-palette-custom{display:flex;align-items:center;gap:6px;padding:6px 8px 2px;border-top:1px solid #f3f4f6;margin:0 -8px;cursor:pointer;font-size:12px;color:#4b5563;transition:color .1s}
+    .sfhl-palette-custom:hover{color:#0b5cab} .sfhl-palette-custom svg{width:12px;height:12px;stroke:currentColor;fill:none;stroke-width:2}
+    .sfhl-row-acts{display:flex;gap:2px;align-items:center;justify-content:flex-end;min-width:0}
+    .sfhl-ra{height:24px;min-width:24px;border:none;border-radius:4px;background:transparent;cursor:pointer;display:inline-flex;align-items:center;justify-content:center;gap:3px;transition:color .1s,background .1s;padding:0 5px;font-size:12px;font-weight:500;white-space:nowrap}
     .sfhl-ra svg{width:12px;height:12px;stroke:currentColor;fill:none;stroke-width:2;stroke-linecap:round;stroke-linejoin:round;flex-shrink:0}
-    .sfhl-ra.toggle-on{color:#16a34a} .sfhl-ra.toggle-on svg{fill:#16a34a;stroke:none}
-    .sfhl-ra.toggle-off{color:#9ca3af} .sfhl-ra.toggle-off svg{stroke:#9ca3af}
-    .sfhl-ra.alarm-on{color:#dc2626} .sfhl-ra.alarm-on svg{stroke:#dc2626;fill:#fee2e2}
+    .sfhl-ra.toggle-on{color:#15803d} .sfhl-ra.toggle-on svg{fill:#16a34a;stroke:none}
+    .sfhl-ra.toggle-off{color:#5b6472} .sfhl-ra.toggle-off svg{stroke:#9ca3af}
+    .sfhl-ra.alarm-on{color:#b91c1c} .sfhl-ra.alarm-on svg{stroke:#dc2626;fill:#fee2e2}
     .sfhl-ra.alarm-off svg{stroke:#cbd5e1;fill:none} .sfhl-ra.alarm-off:hover svg{stroke:#dc2626}
     /* #2 Farb-Legende über der Case-Liste */
     .sfhl-legend{display:flex;flex-wrap:wrap;align-items:center;gap:6px;padding:6px 10px;margin:0 0 4px;background:#f8f9fb;border:1px solid #e5e7eb;border-radius:6px;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,sans-serif}
-    .sfhl-legend-ttl{font-size:10.5px;font-weight:700;color:#9ca3af;text-transform:uppercase;letter-spacing:.4px;margin-right:2px}
-    .sfhl-legend-chip{display:inline-flex;align-items:center;gap:5px;font-size:11.5px;color:#374151;background:#fff;border:1px solid #e5e7eb;border-radius:99px;padding:2px 8px}
-    .sfhl-legend-chip b{color:#0176d3;font-size:11px}
+    .sfhl-legend-ttl{font-size:12px;font-weight:700;color:#5b6472;text-transform:uppercase;letter-spacing:.4px;margin-right:2px}
+    .sfhl-legend-chip{display:inline-flex;align-items:center;gap:5px;font-size:12px;color:#374151;background:#fff;border:1px solid #e5e7eb;border-radius:99px;padding:2px 8px}
+    .sfhl-legend-chip b{color:#0b5cab;font-size:12px}
     .sfhl-legend-sw{width:10px;height:10px;border-radius:3px;flex-shrink:0;box-shadow:inset 0 0 0 1px rgba(0,0,0,.08)}
-    .sfhl-legend-bell{font-size:10px}
+    .sfhl-legend-bell{font-size:12px}
     /* #3 „Regel aus Auswahl"-Button */
     .sfhl-sel-wrap{position:absolute;z-index:2147483646;display:flex;gap:4px}
     .sfhl-sel-btn{background:#0176d3;color:#fff;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,sans-serif;font-size:12px;font-weight:600;padding:5px 10px;border-radius:6px;box-shadow:0 4px 14px rgba(0,0,0,.25);cursor:pointer;user-select:none;white-space:nowrap}
     .sfhl-sel-btn:hover{background:#014486}
     /* v4.6.0 Geräte-Doku-Lookup Popup */
     .sfhl-doku-pop{position:absolute;z-index:2147483646;min-width:200px;max-width:340px;background:#fff;border:1px solid #e5e7eb;border-radius:8px;box-shadow:0 8px 28px rgba(0,0,0,.18);padding:8px 10px;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,sans-serif}
-    .sfhl-doku-hd{font-size:12px;font-weight:700;color:#0176d3;margin:0 0 6px;word-break:break-all}
-    .sfhl-doku-grp{font-size:9.5px;font-weight:700;color:#9ca3af;text-transform:uppercase;letter-spacing:.4px;margin:6px 0 3px}
+    .sfhl-doku-hd{font-size:12px;font-weight:700;color:#0b5cab;margin:0 0 6px;word-break:break-all}
+    .sfhl-doku-grp{font-size:12px;font-weight:700;color:#5b6472;text-transform:uppercase;letter-spacing:.4px;margin:6px 0 3px}
     .sfhl-doku-row{display:flex;flex-wrap:wrap;gap:5px}
-    .sfhl-doku-lnk{display:inline-block;font-size:11.5px;font-weight:600;color:#0176d3;background:#eef4ff;border:1px solid #cfe3fb;border-radius:5px;padding:3px 9px;text-decoration:none;cursor:pointer}
+    .sfhl-doku-lnk{display:inline-block;font-size:12px;font-weight:600;color:#0b5cab;background:#eef4ff;border:1px solid #cfe3fb;border-radius:5px;padding:3px 9px;text-decoration:none;cursor:pointer}
     .sfhl-doku-lnk:hover{background:#0176d3;color:#fff;border-color:#0176d3}
-    .sfhl-doku-more{margin-top:8px;font-size:11px;font-weight:600;color:#0176d3;cursor:pointer;user-select:none}
+    .sfhl-doku-more{margin-top:8px;font-size:12px;font-weight:600;color:#0b5cab;cursor:pointer;user-select:none}
     .sfhl-doku-more:hover{text-decoration:underline}
     /* Doku Tab */
     .sfhl-doku-tab-bar,.sfhl-feat-bar{display:flex;align-items:center;gap:8px;padding:8px 12px;border-bottom:1px solid #f3f4f6;flex-shrink:0}
-    .sfhl-feat-bar-label{font-size:11px;color:#6b7280}
-    .sfhl-feat-bar.off .sfhl-feat-bar-label{color:#9ca3af;text-decoration:line-through}
+    .sfhl-feat-bar-label{font-size:12px;color:#4b5563}
+    .sfhl-feat-bar.off .sfhl-feat-bar-label{color:#5b6472;text-decoration:line-through}
     .sfhl-doku-form{display:flex;flex-direction:column;gap:6px;padding:10px 12px;border-top:1px solid #eef4ff;background:#f8faff;flex-shrink:0}
     .sfhl-doku-form-row{display:flex;gap:6px}
     .sfhl-doku-f-key{flex:0 0 100px;padding:5px 8px;border:1px solid #e5e7eb;border-radius:5px;font-size:12px}
@@ -1222,46 +1371,39 @@
     .sfhl-doku-entry{display:flex;flex-direction:column;gap:3px;padding:7px 12px;border-bottom:1px solid #f9fafb;cursor:default}
     .sfhl-doku-entry:hover{background:#f9fafb}
     .sfhl-doku-entry-top{display:flex;align-items:center;gap:6px}
-    .sfhl-doku-entry-key{font-size:11px;font-weight:700;background:#eef4ff;color:#0176d3;border-radius:4px;padding:1px 6px;flex-shrink:0}
-    .sfhl-doku-entry-type{font-size:10px;color:#9ca3af;background:#f3f4f6;border-radius:3px;padding:1px 5px;flex-shrink:0}
+    .sfhl-doku-entry-key{font-size:12px;font-weight:700;background:#eef4ff;color:#0b5cab;border-radius:4px;padding:1px 6px;flex-shrink:0}
+    .sfhl-doku-entry-type{font-size:12px;color:#5b6472;background:#f3f4f6;border-radius:3px;padding:1px 5px;flex-shrink:0}
     .sfhl-doku-entry-label{font-size:12px;font-weight:500;color:#1a1a1a;flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
-    .sfhl-doku-entry-url{font-size:10.5px;color:#9ca3af;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+    .sfhl-doku-entry-url{font-size:12px;color:#5b6472;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
     .sfhl-doku-entry-acts{display:flex;gap:4px;flex-shrink:0}
-    .sfhl-doku-entry-edit,.sfhl-doku-entry-del{display:flex;align-items:center;justify-content:center;width:22px;height:22px;border-radius:4px;cursor:pointer;color:#9ca3af;transition:background .1s,color .1s}
-    .sfhl-doku-entry-edit:hover{background:#eef4ff;color:#0176d3}
-    .sfhl-doku-entry-del:hover{background:#fee2e2;color:#dc2626}
+    .sfhl-doku-entry-edit,.sfhl-doku-entry-del{display:flex;align-items:center;justify-content:center;width:24px;height:24px;border-radius:4px;cursor:pointer;color:#5b6472;transition:background .1s,color .1s}
+    .sfhl-doku-entry-edit:hover{background:#eef4ff;color:#0b5cab}
+    .sfhl-doku-entry-del:hover{background:#fee2e2;color:#b91c1c}
     .sfhl-doku-entry.disabled .sfhl-doku-entry-key,.sfhl-doku-entry.disabled .sfhl-doku-entry-label,.sfhl-doku-entry.disabled .sfhl-doku-entry-url{opacity:.4;text-decoration:line-through}
-    .sfhl-doku-empty{padding:24px 16px;text-align:center;color:#9ca3af;font-size:12px}
+    .sfhl-doku-empty{padding:24px 16px;text-align:center;color:#5b6472;font-size:12px}
     /* #4 Header-Icon in der SLDS-Kopfleiste */
     .sfhl-hdr-item .sfhl-hdr-btn{position:relative;display:inline-flex;align-items:center;justify-content:center;width:2rem;height:2rem;min-width:2rem;background:transparent;border:none;cursor:pointer;color:inherit;padding:0}
     .sfhl-hdr-mark{display:inline-flex;width:20px;height:20px}
     .sfhl-hdr-mark svg{width:20px;height:20px;stroke:currentColor;fill:none;stroke-width:2;stroke-linecap:round;stroke-linejoin:round}
     .sfhl-hdr-btn .sfhl-hdr-dot{position:absolute;top:4px;right:4px;width:7px;height:7px;border-radius:50%;background:#10b981;box-shadow:0 0 0 1.5px rgba(255,255,255,.6)}
     .sfhl-hdr-btn:hover{opacity:.75}
-    .sfhl-ra:hover{background:#f3f4f6} .sfhl-ra.del{color:#c4c4c4;padding:0 3px} .sfhl-ra.del:hover{color:#ef4444;background:#fef2f2}
+    .sfhl-ra:hover{background:#f3f4f6} .sfhl-ra.del{color:#5b6472;padding:0 3px} .sfhl-ra.del:hover{color:#b91c1c;background:#fef2f2}
     .sfhl-add-bar{display:flex;gap:6px;padding:8px 16px;border-top:1px solid #f3f4f6;flex-shrink:0}
-    .sfhl-add-toggle{display:flex;align-items:center;gap:6px;padding:5px 10px;border:1px dashed #d1d5db;border-radius:6px;background:none;cursor:pointer;color:#9ca3af;font-size:12px;transition:all .15s;width:100%;justify-content:center}
-    .sfhl-add-toggle:hover{border-color:#0176d3;color:#0176d3;background:#eef4ff}
+    .sfhl-add-toggle{display:flex;align-items:center;gap:6px;padding:5px 10px;border:1px dashed #d1d5db;border-radius:6px;background:none;cursor:pointer;color:#5b6472;font-size:12px;transition:all .15s;width:100%;justify-content:center}
+    .sfhl-add-toggle:hover{border-color:#0176d3;color:#0b5cab;background:#eef4ff}
     .sfhl-add-toggle svg{width:14px;height:14px;stroke:currentColor;fill:none;stroke-width:2;stroke-linecap:round}
     .sfhl-add-form{display:none;padding:10px 16px;border-top:1px solid #f3f4f6;background:#fafafa;flex-shrink:0} .sfhl-add-form.vis{display:block}
     .sfhl-add-row{display:grid;grid-template-columns:minmax(0,1fr) 32px;gap:6px;align-items:center}
     .sfhl-add-form input[type="text"]{padding:7px 10px;border:1px solid #e5e7eb;border-radius:6px;font-size:12.5px;width:100%}
     .sfhl-add-form input[type="text"]:focus{outline:none;border-color:#0176d3;box-shadow:0 0 0 2px rgba(1,118,211,.1)}
     .sfhl-add-acts{display:flex;gap:6px;margin-top:8px;justify-content:space-between;align-items:center}
-    .sfhl-match-badge{font-size:11px;color:#6b7280;display:flex;align-items:center;gap:4px} .sfhl-match-badge .num{font-weight:600;color:#0176d3}
+    .sfhl-match-badge{font-size:12px;color:#4b5563;display:flex;align-items:center;gap:4px} .sfhl-match-badge .num{font-weight:600;color:#0b5cab}
     .sfhl-btn-sm{padding:5px 12px;border-radius:6px;font-size:12px;font-weight:500;cursor:pointer;border:1px solid #e5e7eb;background:#fff;color:#374151;transition:all .12s} .sfhl-btn-sm:hover{background:#f9fafb}
     .sfhl-btn-primary{background:#0176d3!important;border-color:#0176d3!important;color:#fff!important} .sfhl-btn-primary:hover{background:#014486!important}
-    .sfhl-rf-sec{border-top:1px solid #e5e7eb;flex-shrink:0;background:#f9fafb}
-    .sfhl-rf-hdr{display:flex;align-items:center;justify-content:space-between;width:100%;padding:10px 16px;cursor:pointer;font-size:12.5px;font-weight:500;color:#374151;transition:background .12s} .sfhl-rf-hdr:hover{background:#f3f4f6}
-    .sfhl-rf-hdr svg{width:14px;height:14px;stroke:#9ca3af;fill:none;stroke-width:2;stroke-linecap:round;stroke-linejoin:round;transition:transform .2s} .sfhl-rf-hdr svg.rot{transform:rotate(180deg)}
-    .sfhl-sp{font-size:10px;font-weight:600;padding:1px 6px;border-radius:99px;margin-left:8px} .sfhl-sp-on{background:#d1fae5;color:#065f46} .sfhl-sp-off{background:#f1f5f9;color:#64748b}
-    .sfhl-rf-body{display:none;padding:0 16px 12px} .sfhl-rf-body.vis{display:block}
-    .sfhl-rf-body .rfr{display:flex;align-items:center;gap:10px;margin-bottom:8px} .sfhl-rf-body label{font-size:12px;color:#6b7280;white-space:nowrap}
-    .sfhl-rf-body input[type="number"]{width:70px;padding:5px 8px;border:1px solid #e5e7eb;border-radius:6px;font-size:12px;text-align:center;-moz-appearance:textfield}
-    .sfhl-rf-body input[type="number"]::-webkit-inner-spin-button{-webkit-appearance:none}
-    .sfhl-tgl{position:relative;width:36px;height:20px;display:inline-block;flex-shrink:0} .sfhl-tgl input{opacity:0;position:absolute;inset:0;width:100%;height:100%;margin:0;cursor:pointer;z-index:1}
+    .sfhl-sp{font-size:12px;font-weight:600;padding:1px 6px;border-radius:99px;margin-left:8px} .sfhl-sp-on{background:#d1fae5;color:#065f46} .sfhl-sp-off{background:#f1f5f9;color:#475569}
+    .sfhl-tgl{position:relative;width:40px;height:24px;display:inline-block;flex-shrink:0} .sfhl-tgl input{opacity:0;position:absolute;inset:0;width:100%;height:100%;margin:0;cursor:pointer;z-index:1}
     .sfhl-tgl .sl{position:absolute;inset:0;background:#d1d5db;border-radius:99px;cursor:pointer;transition:background .2s}
-    .sfhl-tgl .sl::before{content:'';position:absolute;width:16px;height:16px;left:2px;top:2px;background:#fff;border-radius:50%;transition:transform .2s;box-shadow:0 1px 2px rgba(0,0,0,.15)}
+    .sfhl-tgl .sl::before{content:'';position:absolute;width:20px;height:20px;left:2px;top:2px;background:#fff;border-radius:50%;transition:transform .2s;box-shadow:0 1px 2px rgba(0,0,0,.15)}
     .sfhl-tgl input:checked+.sl{background:#0176d3} .sfhl-tgl input:checked+.sl::before{transform:translateX(16px)}
 
     /* ===== Snippets Tab ===== */
@@ -1270,98 +1412,87 @@
     .sfhl-snip-row{padding:8px 16px;border-bottom:1px solid #f8f8f8;cursor:pointer;transition:background .1s}
     .sfhl-snip-row:hover{background:#f9fafb}
     .sfhl-snip-row-top{display:flex;align-items:center;gap:8px}
-    .sfhl-snip-trigger{font-family:monospace;font-size:12px;font-weight:600;color:#0176d3;background:#eef4ff;padding:1px 6px;border-radius:4px;flex-shrink:0}
+    .sfhl-snip-trigger{font-family:monospace;font-size:12px;font-weight:600;color:#0b5cab;background:#eef4ff;padding:1px 6px;border-radius:4px;flex-shrink:0}
     .sfhl-snip-label{font-size:12.5px;font-weight:500;color:#1a1a1a;flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
-    .sfhl-snip-cat{font-size:10px;color:#9ca3af;flex-shrink:0}
-    .sfhl-snip-preview{font-size:11px;color:#9ca3af;margin-top:3px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;max-width:100%}
-    .sfhl-snip-acts{display:flex;gap:2px;flex-shrink:0;margin-left:auto}
-    .sfhl-snip-copy{display:inline-flex;align-items:center;justify-content:center;width:24px;height:24px;border-radius:5px;background:transparent;cursor:pointer;color:#c4c4c4;flex-shrink:0;transition:color .12s,background .12s;padding:0;border:none}
-    .sfhl-snip-copy:hover{color:#0176d3;background:#eef4ff}
+    .sfhl-snip-preview{font-size:12px;color:#5b6472;margin-top:3px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;max-width:100%}
+    .sfhl-snip-copy{display:inline-flex;align-items:center;justify-content:center;width:24px;height:24px;border-radius:5px;background:transparent;cursor:pointer;color:#5b6472;flex-shrink:0;transition:color .12s,background .12s;padding:0;border:none}
+    .sfhl-snip-copy:hover{color:#0b5cab;background:#eef4ff}
     .sfhl-snip-copy svg{width:13px;height:13px;stroke:currentColor;fill:none;stroke-width:2;stroke-linecap:round;stroke-linejoin:round}
 
     /* Snippet editor (inline) */
     .sfhl-snip-editor{display:none;padding:12px 16px;border-top:1px solid #f3f4f6;background:#fafafa;flex-shrink:0;overflow-y:auto;max-height:75vh}
     .sfhl-snip-editor.vis{display:block}
     .sfhl-snip-editor .sfhl-field{margin-bottom:8px}
-    .sfhl-snip-editor .sfhl-field label{display:block;font-size:10px;font-weight:600;color:#9ca3af;text-transform:uppercase;letter-spacing:.3px;margin-bottom:3px}
+    .sfhl-snip-editor .sfhl-field label{display:block;font-size:12px;font-weight:600;color:#5b6472;text-transform:uppercase;letter-spacing:.3px;margin-bottom:3px}
     .sfhl-snip-editor input,.sfhl-snip-editor select{width:100%;padding:6px 10px;border:1px solid #e5e7eb;border-radius:6px;font-size:12.5px}
     .sfhl-snip-editor input:focus,.sfhl-snip-editor select:focus,.sfhl-snip-editor textarea:focus{outline:none;border-color:#0176d3;box-shadow:0 0 0 2px rgba(1,118,211,.1)}
     .sfhl-snip-editor textarea{width:100%;padding:8px 10px;border:1px solid #e5e7eb;border-radius:6px;font-size:12px;font-family:monospace;min-height:160px;resize:vertical;line-height:1.5;white-space:pre;overflow-x:auto}
     .sfhl-snip-editor .sfhl-ed-row{display:grid;grid-template-columns:1fr 1fr;gap:8px}
     .sfhl-snip-editor .sfhl-ed-foot{display:flex;justify-content:space-between;align-items:center;margin-top:8px;padding-top:8px;border-top:1px solid #e5e7eb}
-    .sfhl-snip-editor .sfhl-richtext-hint{font-size:10px;color:#9ca3af;display:flex;align-items:center;gap:4px}
 
     /* Snippet settings area */
-    .sfhl-snip-settings{padding:10px 16px;border-top:1px solid #e5e7eb;background:#f9fafb;flex-shrink:0}
-    .sfhl-snip-settings .sfhl-set-row{display:flex;align-items:center;gap:8px;margin-bottom:6px;font-size:12px}
-    .sfhl-snip-settings label{color:#6b7280;white-space:nowrap;font-size:12px}
-    .sfhl-snip-settings input[type="text"]{flex:1;padding:5px 8px;border:1px solid #e5e7eb;border-radius:6px;font-size:12px}
-    .sfhl-snip-settings select{padding:5px 8px;border:1px solid #e5e7eb;border-radius:6px;font-size:12px}
 
     /* ===== Snippet Dropdown (trigger autocomplete) ===== */
-    .sfhl-dropdown{position:fixed;background:#fff;border:1px solid #e5e7eb;border-radius:10px;box-shadow:0 8px 32px rgba(0,0,0,.16);padding:4px;z-index:2147483647;min-width:260px;max-width:400px;max-height:240px;overflow-y:auto;opacity:0;pointer-events:none;transition:opacity .1s}
-    .sfhl-dropdown.vis{opacity:1;pointer-events:auto}
+    .sfhl-dropdown{position:fixed;background:#fff;border:1px solid #e5e7eb;border-radius:10px;box-shadow:0 8px 32px rgba(0,0,0,.16);padding:4px;z-index:2147483647;min-width:260px;max-width:400px;max-height:min(300px,45vh);overflow-y:auto;visibility:hidden;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,sans-serif}
+    .sfhl-dropdown.vis{visibility:visible}
     .sfhl-dropdown::-webkit-scrollbar{width:4px} .sfhl-dropdown::-webkit-scrollbar-thumb{background:#d1d5db;border-radius:4px}
     .sfhl-dd-item{display:flex;flex-direction:column;padding:8px 10px;border-radius:6px;cursor:pointer;transition:background .1s}
-    .sfhl-dd-item:hover,.sfhl-dd-item.selected{background:#f3f4f6}
+    .sfhl-dd-item.selected{background:#dbeafe;box-shadow:inset 3px 0 0 #0176d3}
     .sfhl-dd-item-top{display:flex;align-items:center;gap:6px}
-    .sfhl-dd-trigger{font-family:monospace;font-size:11px;font-weight:600;color:#0176d3;background:#eef4ff;padding:1px 5px;border-radius:3px}
+    .sfhl-dd-trigger{font-family:monospace;font-size:12px;font-weight:600;color:#0b5cab;background:#eef4ff;padding:1px 5px;border-radius:3px}
     .sfhl-dd-label{font-size:12px;font-weight:500;color:#1a1a1a}
-    .sfhl-dd-cat{font-size:10px;color:#9ca3af;margin-left:auto}
-    .sfhl-dd-preview{font-size:11px;color:#9ca3af;margin-top:2px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
-    .sfhl-dd-hint{padding:6px 10px;font-size:10px;color:#9ca3af;border-top:1px solid #f3f4f6;margin-top:2px}
+    .sfhl-dd-cat{font-size:12px;color:#5b6472;margin-left:auto}
+    .sfhl-dd-preview{font-size:12px;color:#5b6472;margin-top:2px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+    .sfhl-dd-hint{padding:6px 10px;font-size:12px;color:#5b6472;border-top:1px solid #f3f4f6;margin-top:2px}
 
     /* Category headers (snippets) */
-    .sfhl-cat-hdr{display:flex;align-items:center;gap:6px;padding:6px 16px;cursor:pointer;user-select:none;background:#f9fafb;border-bottom:1px solid #f3f4f6;border-top:1px solid #f3f4f6;font-size:11px;font-weight:600;color:#6b7280;transition:background .12s}
+    .sfhl-cat-hdr{display:flex;align-items:center;gap:6px;padding:6px 16px;cursor:pointer;user-select:none;background:#f9fafb;border-bottom:1px solid #f3f4f6;border-top:1px solid #f3f4f6;font-size:12px;font-weight:600;color:#4b5563;transition:background .12s}
     .sfhl-cat-hdr:hover{background:#f3f4f6}
     .sfhl-cat-hdr svg{width:12px;height:12px;stroke:currentColor;fill:none;stroke-width:2.5;stroke-linecap:round;stroke-linejoin:round;transition:transform .2s;flex-shrink:0}
     .sfhl-cat-hdr.collapsed svg{transform:rotate(-90deg)}
-    .sfhl-cat-count{margin-left:auto;font-size:10px;font-weight:500;color:#9ca3af}
+    .sfhl-cat-count{margin-left:auto;font-size:12px;font-weight:500;color:#5b6472}
     .sfhl-cat-body.collapsed{display:none}
-    .sfhl-cat-del{display:inline-flex;align-items:center;justify-content:center;width:16px;height:16px;border-radius:3px;cursor:pointer;color:#d1d5db;font-size:11px;flex-shrink:0;line-height:1;transition:background .1s,color .1s}
-    .sfhl-cat-del:hover{background:#fee2e2;color:#dc2626}
+    .sfhl-cat-del{display:inline-flex;align-items:center;justify-content:center;width:24px;height:24px;border-radius:3px;cursor:pointer;color:#6b7280;font-size:12px;flex-shrink:0;line-height:1;transition:background .1s,color .1s}
+    .sfhl-cat-del:hover{background:#fee2e2;color:#b91c1c}
 
     /* Folder headers (rules) */
-    .sfhl-folder-hdr{display:flex;align-items:center;gap:6px;padding:5px 12px 5px 16px;cursor:pointer;user-select:none;background:#eef4ff;border-bottom:1px solid #eef4ff;border-top:1px solid #eef4ff;font-size:11px;font-weight:600;color:#014486;transition:background .12s}
+    .sfhl-folder-hdr{display:flex;align-items:center;gap:6px;padding:5px 12px 5px 16px;cursor:pointer;user-select:none;background:#eef4ff;border-bottom:1px solid #eef4ff;border-top:1px solid #eef4ff;font-size:12px;font-weight:600;color:#014486;transition:background .12s}
     .sfhl-folder-hdr:hover{background:#eef4ff}
     .sfhl-folder-hdr .sfhl-chev{width:12px;height:12px;stroke:currentColor;fill:none;stroke-width:2.5;stroke-linecap:round;stroke-linejoin:round;transition:transform .2s;flex-shrink:0}
     .sfhl-folder-hdr.collapsed .sfhl-chev{transform:rotate(-90deg)}
     .sfhl-folder-name{flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
-    .sfhl-folder-count{font-size:10px;font-weight:500;color:#0176d3;opacity:.7;padding:0 4px}
-    .sfhl-folder-del{padding:2px 4px;border-radius:4px;color:#a78bfa;transition:color .1s,background .1s;margin-left:4px;display:flex;align-items:center}
-    .sfhl-folder-del:hover{color:#dc2626;background:#fef2f2}
+    .sfhl-folder-count{font-size:12px;font-weight:500;color:#0b5cab;opacity:.7;padding:0 4px}
+    .sfhl-folder-del{padding:2px 4px;border-radius:4px;color:#5b6472;transition:color .1s,background .1s;margin-left:4px;display:flex;align-items:center}
+    .sfhl-folder-del:hover{color:#b91c1c;background:#fef2f2}
     .sfhl-folder-del svg{width:11px;height:11px;stroke:currentColor;fill:none;stroke-width:2;stroke-linecap:round}
     .sfhl-folder-body.collapsed{display:none}
     .sfhl-folder-body .sfhl-row{padding-left:28px}
     .sfhl-folder-hdr.drag-over-folder{background:#ddd6fe!important;outline:2px dashed #0176d3}
     /* v4.6.5: Sortier-Pfeile für Ordner + Snippet-Kategorien */
-    .sfhl-mv{display:inline-flex;align-items:center;justify-content:center;width:18px;height:18px;border-radius:4px;cursor:pointer;color:#9ca3af;font-size:9px;flex-shrink:0;user-select:none;transition:background .1s,color .1s}
-    .sfhl-mv:hover{background:#dbeafe;color:#0176d3}
+    .sfhl-mv{display:inline-flex;align-items:center;justify-content:center;width:24px;height:24px;border-radius:4px;cursor:pointer;color:#5b6472;font-size:12px;flex-shrink:0;user-select:none;transition:background .1s,color .1s}
+    .sfhl-mv:hover{background:#dbeafe;color:#0b5cab}
     .sfhl-ungrouped-body.drag-over-folder{outline:2px dashed #9ca3af;background:#f9fafb}
-    .sfhl-ungrouped-hdr{display:flex;align-items:center;gap:6px;padding:4px 16px;font-size:10px;font-weight:600;color:#9ca3af;text-transform:uppercase;letter-spacing:.5px;border-bottom:1px solid #f3f4f6;background:#fafafa;flex-shrink:0}
-    .sfhl-folder-add-btn{display:flex;align-items:center;gap:4px;padding:5px 10px;border:1px dashed #c4b5fd;border-radius:6px;background:none;cursor:pointer;color:#0176d3;font-size:11px;font-weight:500;transition:all .15s;white-space:nowrap;flex-shrink:0}
+    .sfhl-ungrouped-hdr{display:flex;align-items:center;gap:6px;padding:4px 16px;font-size:12px;font-weight:600;color:#5b6472;text-transform:uppercase;letter-spacing:.5px;border-bottom:1px solid #f3f4f6;background:#fafafa;flex-shrink:0}
+    .sfhl-folder-add-btn{display:flex;align-items:center;gap:4px;padding:5px 10px;border:1px dashed #c4b5fd;border-radius:6px;background:none;cursor:pointer;color:#0b5cab;font-size:12px;font-weight:500;transition:all .15s;white-space:nowrap;flex-shrink:0}
     .sfhl-folder-add-btn:hover{border-color:#0176d3;background:#eef4ff}
 
     /* Rich-Text Toolbar */
-    .sfhl-rte-wrap{border:1px solid #e5e7eb;border-radius:6px;overflow:hidden;display:none}
-    .sfhl-rte-wrap.vis{display:block}
     .sfhl-rte-toolbar{display:flex;gap:2px;padding:4px 6px;background:#f9fafb;border-bottom:1px solid #e5e7eb;flex-wrap:wrap}
     .sfhl-rtb{width:26px;height:26px;border:none;border-radius:4px;background:transparent;cursor:pointer;color:#374151;display:inline-flex;align-items:center;justify-content:center;font-size:13px;font-weight:600;transition:background .1s}
-    .sfhl-rtb:hover{background:#e5e7eb} .sfhl-rtb.active{background:#ddd6fe;color:#0176d3}
+    .sfhl-rtb:hover{background:#e5e7eb} .sfhl-rtb.active{background:#ddd6fe;color:#0b5cab}
     .sfhl-rtb svg{width:14px;height:14px;stroke:currentColor;fill:none;stroke-width:2;stroke-linecap:round;stroke-linejoin:round}
     .sfhl-rte-divider{width:1px;background:#e5e7eb;margin:3px 2px;flex-shrink:0}
     .sfhl-rte-body{min-height:160px;max-height:420px;overflow-y:auto;overflow-x:auto;padding:8px 10px;font-size:12.5px;line-height:1.6;outline:none;white-space:pre-wrap}
     .sfhl-rte-body:focus{box-shadow:inset 0 0 0 2px rgba(1,118,211,.15)}
     .sfhl-rte-body ul,.sfhl-rte-body ol{padding-left:18px;margin:2px 0}
-    .sfhl-rte-body a{color:#0176d3;text-decoration:underline}
+    .sfhl-rte-body a{color:#0b5cab;text-decoration:underline}
     /* Usage badge */
-    .sfhl-usage-badge{font-size:9.5px;font-weight:600;color:#0176d3;background:#eef4ff;padding:0 5px;border-radius:99px;flex-shrink:0;margin-left:auto}
     /* Settings tab */
     .sfhl-settings-body{flex:1;overflow-y:auto;padding:12px 16px;min-height:0}
     .sfhl-settings-body::-webkit-scrollbar{width:4px} .sfhl-settings-body::-webkit-scrollbar-thumb{background:#d1d5db;border-radius:4px}
     .sfhl-set-section{margin-bottom:16px;padding-bottom:16px;border-bottom:1px solid #f3f4f6}
     .sfhl-set-section:last-child{border-bottom:none;margin-bottom:0}
-    .sfhl-set-section h3{font-size:11px;font-weight:700;color:#9ca3af;text-transform:uppercase;letter-spacing:.5px;margin:0 0 10px}
+    .sfhl-set-section h3{font-size:12px;font-weight:700;color:#5b6472;text-transform:uppercase;letter-spacing:.5px;margin:0 0 10px}
     /* Help accordion */
     .sfhl-help-acc{display:flex;flex-direction:column;gap:5px;padding:10px 14px 14px}
     .sfhl-help-sec{border:1px solid #e5e7eb;border-radius:8px;overflow:hidden}
@@ -1377,70 +1508,55 @@
     .sfhl-help-inn{padding:10px 14px 12px;font-size:12px;line-height:1.6;color:#374151;border-top:1px solid #f3f4f6}
     .sfhl-help-inn p{margin:0 0 7px}.sfhl-help-inn p:last-child{margin-bottom:0}
     .sfhl-help-inn ul{margin:3px 0 7px 16px;padding:0}.sfhl-help-inn li{margin-bottom:2px}
-    .sfhl-help-inn code{background:#f3f4f6;border-radius:3px;padding:1px 4px;font-size:11px;font-family:monospace;color:#0176d3}
-    .sfhl-help-tbl{width:100%;border-collapse:collapse;font-size:11.5px;margin:5px 0 6px}
-    .sfhl-help-tbl th{text-align:left;padding:4px 7px;font-weight:600;color:#6b7280;background:#f9fafb;border-bottom:1px solid #e5e7eb;font-size:11px}
+    .sfhl-help-inn code{background:#f3f4f6;border-radius:3px;padding:1px 4px;font-size:12px;font-family:monospace;color:#0b5cab}
+    .sfhl-help-tbl{width:100%;border-collapse:collapse;font-size:12px;margin:5px 0 6px}
+    .sfhl-help-tbl th{text-align:left;padding:4px 7px;font-weight:600;color:#4b5563;background:#f9fafb;border-bottom:1px solid #e5e7eb;font-size:12px}
     .sfhl-help-tbl td{padding:4px 7px;border-bottom:1px solid #f9fafb;vertical-align:top}
     .sfhl-help-tbl tr:last-child td{border-bottom:none}
     .sfhl-help-tbl td:first-child{white-space:nowrap;color:#4b5563}
     /* Snippet-Vorschau Popup */
     .sfhl-snip-prev{position:fixed;background:#fff;border:1px solid #e5e7eb;border-radius:10px;box-shadow:0 8px 32px rgba(0,0,0,.18);padding:12px 14px;z-index:2147483648;width:280px;max-height:220px;overflow:hidden;pointer-events:none;opacity:0;transition:opacity .12s}
     .sfhl-snip-prev.vis{opacity:1}
-    .sfhl-snip-prev-lbl{font-size:10px;font-weight:700;color:#9ca3af;text-transform:uppercase;letter-spacing:.4px;margin-bottom:7px}
+    .sfhl-snip-prev-lbl{font-size:12px;font-weight:700;color:#5b6472;text-transform:uppercase;letter-spacing:.4px;margin-bottom:7px}
     .sfhl-snip-prev-body{font-size:12px;line-height:1.55;color:#374151;overflow:hidden;max-height:170px}
     .sfhl-snip-prev-body b,.sfhl-snip-prev-body strong{font-weight:600}
     .sfhl-snip-prev-body i,.sfhl-snip-prev-body em{font-style:italic}
     .sfhl-snip-prev-body ul,.sfhl-snip-prev-body ol{padding-left:16px;margin:2px 0}
-    .sfhl-snip-prev-body a{color:#0176d3;text-decoration:underline}
+    .sfhl-snip-prev-body a{color:#0b5cab;text-decoration:underline}
     /* Empty states */
-    .sfhl-empty{display:flex;flex-direction:column;align-items:center;justify-content:center;padding:28px 16px;gap:7px;color:#9ca3af}
+    .sfhl-empty{display:flex;flex-direction:column;align-items:center;justify-content:center;padding:28px 16px;gap:7px;color:#5b6472}
     .sfhl-empty svg{width:38px;height:38px;stroke:#d1d5db;fill:none;stroke-width:1.5;stroke-linecap:round;stroke-linejoin:round}
-    .sfhl-empty-title{font-size:13px;font-weight:600;color:#6b7280;margin:0}
-    .sfhl-empty-sub{font-size:11.5px;text-align:center;line-height:1.5;max-width:210px;margin:0}
+    .sfhl-empty-title{font-size:13px;font-weight:600;color:#4b5563;margin:0}
+    .sfhl-empty-sub{font-size:12px;text-align:center;line-height:1.5;max-width:210px;margin:0}
     /* Hit count badge (Trefferstatistik) */
-    .sfhl-hits{font-size:9px;font-weight:700;color:#0176d3;background:#eef4ff;border-radius:99px;padding:1px 5px;flex-shrink:0;cursor:default}
+    .sfhl-hits{font-size:12px;font-weight:700;color:#0b5cab;background:#eef4ff;border-radius:99px;padding:1px 5px;flex-shrink:0;cursor:default}
     /* Priority badge */
-    .sfhl-rule-prio{min-width:34px;height:26px;border-radius:6px;background:#f3f4f6;color:#b0b7c3;font-size:13px;font-weight:700;display:flex;align-items:center;justify-content:center;flex-shrink:0;font-family:monospace}
+    .sfhl-rule-prio{min-width:34px;height:26px;border-radius:6px;background:#f3f4f6;color:#5b6472;font-size:13px;font-weight:700;display:flex;align-items:center;justify-content:center;flex-shrink:0;font-family:monospace}
     /* v4.6.5: Prio direkt eintippbar — löst das Priorisieren über Ordnergrenzen hinweg */
-    .sfhl-rule-prio-inp{width:34px;height:26px;box-sizing:border-box;border:1px solid #cfe3fb;border-radius:6px;background:#eef4ff;color:#0176d3;font-size:13px;font-weight:700;text-align:center;font-family:monospace;padding:0;flex-shrink:0;cursor:text}
+    .sfhl-rule-prio-inp{width:34px;height:26px;box-sizing:border-box;border:1px solid #cfe3fb;border-radius:6px;background:#eef4ff;color:#0b5cab;font-size:13px;font-weight:700;text-align:center;font-family:monospace;padding:0;flex-shrink:0;cursor:text}
     .sfhl-rule-prio-inp:hover{border-color:#0176d3}
     .sfhl-rule-prio-inp:focus{outline:none;border-color:#0176d3;background:#fff;box-shadow:0 0 0 2px rgba(1,118,211,.15)}
-    .sfhl-row:not(.disabled) .sfhl-rule-prio.has-prio{background:#eef4ff;color:#0176d3}
+    .sfhl-row:not(.disabled) .sfhl-rule-prio.has-prio{background:#eef4ff;color:#0b5cab}
     /* Category chips */
     /* RF countdown ring */
-    .sfhl-rf-ring-wrap{display:flex;flex-direction:column;align-items:center;padding:14px 0 8px;gap:5px}
-    .sfhl-rf-ring{position:relative;width:88px;height:88px;opacity:0;transition:opacity .4s}
-    .sfhl-rf-ring.vis{opacity:1}
-    .sfhl-rf-ring svg{width:88px;height:88px;transform:rotate(-90deg)}
-    .sfhl-rf-ring-bg{fill:none;stroke:#f3f4f6;stroke-width:7}
-    .sfhl-rf-ring-prog{fill:none;stroke:#0176d3;stroke-width:7;stroke-linecap:round;stroke-dasharray:263.9;stroke-dashoffset:0;transition:stroke-dashoffset .9s linear}
-    .sfhl-rf-ring-lbl{position:absolute;inset:0;display:flex;align-items:center;justify-content:center;font-size:17px;font-weight:700;color:#374151}
-    .sfhl-rf-ring-status{font-size:11px;color:#9ca3af;font-weight:500}
     .sfhl-set-row2{display:flex;align-items:center;gap:8px;margin-bottom:8px;font-size:12.5px;color:#374151}
-    .sfhl-set-row2 label{min-width:128px;font-size:12px;color:#6b7280;flex-shrink:0}
+    .sfhl-set-row2 label{min-width:128px;font-size:12px;color:#4b5563;flex-shrink:0}
     .sfhl-set-row2 input[type="text"],.sfhl-set-row2 select{flex:1;padding:6px 10px;border:1px solid #e5e7eb;border-radius:6px;font-size:12.5px}
     .sfhl-set-row2 input:focus,.sfhl-set-row2 select:focus{outline:none;border-color:#0176d3;box-shadow:0 0 0 2px rgba(1,118,211,.1)}
     .sfhl-set-actions{display:flex;flex-wrap:wrap;gap:6px;margin-top:4px}
-    .sfhl-btn-danger{padding:6px 12px;border-radius:6px;font-size:12px;font-weight:500;cursor:pointer;border:1px solid #fca5a5;background:#fef2f2;color:#dc2626;transition:all .12s}
+    .sfhl-btn-danger{padding:6px 12px;border-radius:6px;font-size:12px;font-weight:500;cursor:pointer;border:1px solid #fca5a5;background:#fef2f2;color:#b91c1c;transition:all .12s}
     .sfhl-btn-danger:hover{background:#fee2e2;border-color:#f87171}
     /* Refresh tab */
-    .sfhl-refresh-body{flex:1;overflow-y:auto;padding:16px;min-height:0}
-    .sfhl-rf-card{background:#f9fafb;border:1px solid #e5e7eb;border-radius:10px;padding:14px 16px;margin-bottom:12px}
-    .sfhl-rf-card h3{font-size:11px;font-weight:700;color:#9ca3af;text-transform:uppercase;letter-spacing:.5px;margin:0 0 10px}
-    .sfhl-rf-card .rfr{display:flex;align-items:center;gap:10px;margin-bottom:8px}
-    .sfhl-rf-card label{font-size:12px;color:#6b7280;white-space:nowrap}
-    .sfhl-rf-card input[type="number"]{width:70px;padding:5px 8px;border:1px solid #e5e7eb;border-radius:6px;font-size:12px;text-align:center;-moz-appearance:textfield}
-    .sfhl-rf-card input[type="number"]::-webkit-inner-spin-button{-webkit-appearance:none}
     .sfhl-rf-presets{display:flex;gap:6px;margin-top:4px;flex-wrap:wrap}
-    .sfhl-rf-preset{padding:3px 10px;border-radius:99px;border:1px solid #e5e7eb;background:#fff;font-size:11px;font-weight:500;color:#374151;cursor:pointer;transition:all .12s}
-    .sfhl-rf-preset:hover{background:#eef4ff;border-color:#0176d3;color:#0176d3}
+    .sfhl-rf-preset{padding:3px 10px;border-radius:99px;border:1px solid #e5e7eb;background:#fff;font-size:12px;font-weight:500;color:#374151;cursor:pointer;transition:all .12s}
+    .sfhl-rf-preset:hover{background:#eef4ff;border-color:#0176d3;color:#0b5cab}
     .sfhl-rf-preset.active{background:#0176d3;border-color:#0176d3;color:#fff}
     /* Editor always-on toolbar (plain mode too) */
     .sfhl-editor-wrap{border:1px solid #e5e7eb;border-radius:6px;overflow:hidden}
     .sfhl-editor-content{min-height:110px;max-height:200px;overflow-y:auto;padding:8px 10px;font-size:12.5px;line-height:1.6;outline:none;word-break:break-word;font-family:inherit}
     .sfhl-editor-content:focus{box-shadow:inset 0 0 0 2px rgba(1,118,211,.15)}
     .sfhl-editor-content ul,.sfhl-editor-content ol{padding-left:18px;margin:2px 0}
-    .sfhl-editor-content a{color:#0176d3;text-decoration:underline;cursor:pointer}
+    .sfhl-editor-content a{color:#0b5cab;text-decoration:underline;cursor:pointer}
 
     /* Snippet Drag&Drop (#9) */
     .sfhl-snip-row{cursor:default}
@@ -1448,43 +1564,87 @@
     .sfhl-snip-row.sfhl-sn-dragging{opacity:.3;background:#eef4ff}
     .sfhl-snip-row.sfhl-sn-over-top{border-top:2px solid #0176d3}
     .sfhl-snip-row.sfhl-sn-over-bot{border-bottom:2px solid #0176d3}
-    .sfhl-snip-grip{color:#d1d5db;cursor:grab;flex-shrink:0;padding:0 2px;display:flex;align-items:center}
+    .sfhl-snip-grip{color:#6b7280;cursor:grab;flex-shrink:0;padding:0 2px;display:flex;align-items:center}
     .sfhl-snip-grip svg{width:12px;height:12px;stroke:currentColor;fill:none;stroke-width:2;stroke-linecap:round}
-    .sfhl-snip-row:hover .sfhl-snip-grip{color:#9ca3af}
+    .sfhl-snip-row:hover .sfhl-snip-grip{color:#5b6472}
     /* Kategorie-Umbenennung (#7) */
     .sfhl-cat-hdr span.sfhl-cat-name{cursor:text}
     /* Lang-Tabs (#34) */
-    .sfhl-lang-tab{padding:3px 10px;border-radius:4px;font-size:11px;font-weight:600;cursor:pointer;border:1px solid #e5e7eb;background:#fff;color:#9ca3af;transition:all .12s}
-    .sfhl-lang-tab.active{background:#eef4ff;border-color:#0176d3;color:#0176d3}
+    .sfhl-lang-tab{padding:3px 10px;border-radius:4px;font-size:12px;font-weight:600;cursor:pointer;border:1px solid #e5e7eb;background:#fff;color:#5b6472;transition:all .12s}
+    .sfhl-lang-tab.active{background:#eef4ff;border-color:#0176d3;color:#0b5cab}
     /* Favoriten-Stern */
     .sfhl-fav{font-size:14px;cursor:pointer;flex-shrink:0;opacity:.35;transition:opacity .15s,color .15s;padding:0 2px;user-select:none;line-height:1}
     .sfhl-fav:hover{opacity:.7}
-    .sfhl-fav.on{opacity:1;color:#f59e0b}
+    .sfhl-fav.on{opacity:1;color:#a16207}
 
     /* Platzhalter-Picker (#43) */
-    .sfhl-ph-picker{position:fixed;background:#fff;border:1px solid #e5e7eb;border-radius:10px;box-shadow:0 8px 28px rgba(0,0,0,.14);z-index:2147483647;width:300px;max-height:320px;overflow-y:auto;opacity:0;pointer-events:none;transition:opacity .12s}
-    .sfhl-ph-picker.vis{opacity:1;pointer-events:auto}
+    .sfhl-ph-picker{position:fixed;background:#fff;border:1px solid #e5e7eb;border-radius:10px;box-shadow:0 8px 28px rgba(0,0,0,.14);z-index:2147483647;width:300px;max-height:320px;overflow-y:auto;opacity:0;visibility:hidden;pointer-events:none;transition:opacity .12s}
+    .sfhl-ph-picker.vis{opacity:1;visibility:visible;pointer-events:auto}
     .sfhl-ph-picker::-webkit-scrollbar{width:4px} .sfhl-ph-picker::-webkit-scrollbar-thumb{background:#d1d5db;border-radius:4px}
-    .sfhl-ph-hdr{padding:8px 12px;font-size:10px;font-weight:700;color:#9ca3af;text-transform:uppercase;letter-spacing:.5px;border-bottom:1px solid #f3f4f6;background:#f9fafb;position:sticky;top:0}
+    .sfhl-ph-hdr{padding:8px 12px;font-size:12px;font-weight:700;color:#5b6472;text-transform:uppercase;letter-spacing:.5px;border-bottom:1px solid #f3f4f6;background:#f9fafb;position:sticky;top:0}
     .sfhl-ph-item{display:flex;align-items:center;justify-content:space-between;padding:6px 12px;cursor:pointer;transition:background .1s;border-bottom:1px solid #f8f8f8}
     .sfhl-ph-item:hover{background:#f3f4f6}
-    .sfhl-ph-code{font-family:monospace;font-size:11px;font-weight:600;color:#0176d3;background:#eef4ff;padding:1px 5px;border-radius:3px}
-    .sfhl-ph-val{font-size:11px;color:#6b7280;max-width:140px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+    .sfhl-ph-code{font-family:monospace;font-size:12px;font-weight:600;color:#0b5cab;background:#eef4ff;padding:1px 5px;border-radius:3px}
+    .sfhl-ph-val{font-size:12px;color:#4b5563;max-width:140px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
     /* Markdown-Import (#44) */
-    .sfhl-rtb-md{font-size:10px;font-weight:700;letter-spacing:-.3px}
+    .sfhl-rtb-md{font-size:12px;font-weight:700;letter-spacing:-.3px}
 
     /* Eingabe-Variable (#45) */
-    .sfhl-var-hint{font-size:10px;color:#0176d3;margin-top:2px}
+    .sfhl-var-hint{font-size:12px;color:#0b5cab;margin-top:2px}
     /* Zeichen-/Wortzähler */
-    .sfhl-counter{font-size:10px;color:#9ca3af;margin-top:3px;text-align:right;height:14px}
-    .sfhl-counter .warn{color:#f59e0b;font-weight:600}
+    .sfhl-counter{font-size:12px;color:#5b6472;margin-top:3px;text-align:right;height:14px}
+    .sfhl-counter .warn{color:#a16207;font-weight:600}
     /* Spellcheck-Sprachumschalter */
-    .sfhl-spell-lang{font-size:10px;color:#9ca3af;cursor:pointer;text-decoration:underline;text-underline-offset:2px}
-    .sfhl-spell-lang:hover{color:#0176d3}
+    .sfhl-spell-lang{font-size:12px;color:#5b6472;cursor:pointer;text-decoration:underline;text-underline-offset:2px}
+    .sfhl-spell-lang:hover{color:#0b5cab}
     /* Footer */
-    .sfhl-footer{padding:6px 16px;text-align:right;font-size:10px;color:#c4c4c4;border-top:1px solid #f3f4f6;flex-shrink:0;letter-spacing:.2px}
-    .sfhl-footer a{color:#c4c4c4;text-decoration:none;transition:color .12s}
-    .sfhl-footer a:hover{color:#0176d3}
+    .sfhl-footer{padding:6px 16px;text-align:right;font-size:12px;color:#5b6472;border-top:1px solid #f3f4f6;flex-shrink:0;letter-spacing:.2px}
+    .sfhl-footer a{color:#5b6472;text-decoration:none;transition:color .12s}
+    .sfhl-footer a:hover{color:#0b5cab}
+
+    /* v5: Dialoge, Case-Karte, Countdown, Kennzeichen in der Liste */
+    .sfhl-panel [hidden]{display:none!important}
+    .sfhl-panel *,.sfhl-modal *,.sfhl-dropdown *{box-sizing:border-box}
+    .sfhl-panel button,.sfhl-modal button{font-family:inherit;line-height:1.3}
+    :is(.sfhl-panel,.sfhl-modal,.sfhl-palette,.sfhl-ph-picker,.sfhl-toast,.sfhl-sel-wrap) :focus-visible{outline:2px solid #0b5cab;outline-offset:1px}
+    .sfhl-btn-sm{min-height:28px} .sfhl-tab{min-height:32px} .sfhl-lang-tab,.sfhl-rf-preset{min-height:24px;display:inline-flex;align-items:center}
+    .sfhl-search-clear.vis{display:flex} .sfhl-spell-lang{min-height:24px;display:inline-flex;align-items:center}
+    .sfhl-fav{opacity:1;color:#6b7280;min-width:24px;height:24px;display:inline-flex;align-items:center;justify-content:center} .sfhl-fav.on{color:#a16207}
+    .sfhl-folder-del{width:24px;height:24px;justify-content:center;color:#5b6472}
+    .sfhl-ra.alarm-off,.sfhl-rule-more{color:#5b6472} .sfhl-ra.alarm-off svg{stroke:currentColor}
+    .sfhl-counter{height:auto;min-height:16px}
+    .sfhl-colhdr>:last-child{text-align:right}
+    .sfhl-snip-label{min-height:24px;line-height:24px}
+    .sfhl-tag{font-size:12px;color:#374151;background:#eef0f3;border-radius:4px;padding:1px 5px;max-width:56px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+    .sfhl-row:has(.sfhl-tag){grid-template-columns:20px 36px minmax(0,1fr) 28px auto}
+    .sfhl-modal{width:420px;padding:18px 20px} .sfhl-modal h3{font-size:16px;margin-bottom:10px} .sfhl-modal-body{font-size:13px;max-height:60vh;overflow:auto;line-height:1.5} .sfhl-modal-body p{margin:0 0 10px} .sfhl-modal-body ul{margin:0 0 10px 18px;padding:0;list-style:disc}
+    .sfhl-f{margin:0 0 12px} .sfhl-f label{display:block;font-weight:600;margin-bottom:4px} .sfhl-f small,.sfhl-f-check small{display:block;color:#4b5563;font-size:12px}
+    .sfhl-f input,.sfhl-f select,.sfhl-f textarea,.sfhl-set-missing{width:100%;padding:7px 10px;border:1px solid #8a94a3;border-radius:6px;font:13px/1.4 inherit;font-family:inherit;color:#1a1a1a;background:#fff}
+    .sfhl-f .sfhl-invalid{border-color:#b91c1c;box-shadow:0 0 0 2px rgba(185,28,28,.15)}
+    .sfhl-f-check{display:flex;gap:8px;align-items:flex-start;padding:4px 0;cursor:pointer} .sfhl-f-check input{width:16px;height:16px;margin:2px 0 0;flex-shrink:0;position:static;opacity:1}
+    .sfhl-modal .sfhl-btn-danger{margin-right:auto} .sfhl-modal-acts .sfhl-btn-danger{order:-1}
+    .sfhl-diag{width:100%;font-size:12px;border-collapse:collapse} .sfhl-diag th{text-align:left;font-weight:600;padding:3px 8px 3px 0;vertical-align:top;white-space:nowrap} .sfhl-diag td{padding:3px 0;white-space:pre-wrap;overflow-wrap:anywhere}
+    .sfhl-toast{max-width:min(560px,92vw)} .sfhl-toast--warn{background:#7a4a00} .sfhl-toast--warn::before{content:'!'}
+    .sfhl-case-card{padding:10px 16px;border-bottom:1px solid #e5e7eb;background:#f4f8fd;flex-shrink:0;max-height:38vh;overflow:auto}
+    .sfhl-cc-h{display:flex;gap:8px;align-items:baseline;font-size:13px} .sfhl-cc-h span{color:#4b5563;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+    .sfhl-cc-dev{display:flex;flex-wrap:wrap;gap:6px;align-items:center;font-size:12px;margin-top:6px}
+    .sfhl-cc-acts{display:flex;flex-wrap:wrap;gap:6px;margin-top:8px}
+    .sfhl-cc-rem{display:flex;align-items:center;gap:10px;font-size:12px;margin-top:6px} .sfhl-cc-rem a{color:#0b5cab;margin-right:auto} .sfhl-cc-rem.due span{color:#b91c1c;font-weight:600}
+    .sfhl-watch-note{padding:7px 16px;font-size:12px;background:#fff4d6;color:#5f3d00;border-bottom:1px solid #f0dca4;flex-shrink:0}
+    .sfhl-note{font-size:12px;color:#4b5563;margin:6px 0;line-height:1.5} .sfhl-set-hint{font-size:12px;color:#4b5563}
+    .sfhl-set-row2 input[type="number"]{width:90px;padding:6px 10px;border:1px solid #e5e7eb;border-radius:6px;font-size:13px}
+    .sfhl-map summary{cursor:pointer;font-size:12.5px;color:#0b5cab;padding:4px 0} .sfhl-set-actions{margin:8px 0}
+    .sfhl-bk-row{display:flex;align-items:center;justify-content:space-between;gap:10px;font-size:12px;padding:6px 0;border-bottom:1px solid #f3f4f6} .sfhl-bk-row small{display:block;font-size:12px;color:#4b5563}
+    .sfhl-dd-num{font-size:12px;font-weight:600;color:#374151;background:#eef0f3;border-radius:4px;min-width:18px;text-align:center;flex-shrink:0} .sfhl-dd-label{flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap} .sfhl-dd-fav{color:#a16207} .sfhl-dd-lang{font-size:12px;color:#0b5cab;font-weight:600}
+    .sfhl-dd-item.selected .sfhl-dd-preview,.sfhl-dd-item.selected .sfhl-dd-cat{color:#374151}
+    .sfhl-cd{position:fixed;z-index:5;transform:translateX(-50%);background:#fff;border:1px solid #c9d1dc;border-radius:9px;padding:0 5px;font:600 12px/15px -apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,sans-serif;color:#374151;pointer-events:none;white-space:nowrap}
+    .sfhl-hdr-btn .sfhl-hdr-dot.off,.sfhl-trigger .sfhl-dot.off{background:#94a3b8} .sfhl-hdr-btn .sfhl-hdr-dot.warn,.sfhl-trigger .sfhl-dot.warn{background:#f59e0b;box-shadow:0 0 0 2px rgba(245,158,11,.35)}
+    .sfhl-count:not(:empty){font-size:12px;font-weight:600;color:#4b5563;padding-left:6px;border-left:1px solid #d1d5db}
+    .sfhl-sel-btn{border:none}
+    [data-sfhl-tag]::after,[data-sfhl-dup]::after{display:inline-block;margin-left:6px;padding:0 5px;border-radius:4px;font:600 12px/16px -apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,sans-serif;white-space:nowrap}
+    [data-sfhl-tag]::after{content:attr(data-sfhl-tag);background:rgba(255,255,255,.75);color:#1f2937;border:1px solid rgba(0,0,0,.25)}
+    [data-sfhl-dup]::after{content:attr(data-sfhl-dup);background:#374151;color:#fff}
+    @media (prefers-reduced-motion:reduce){.sfhl-panel,.sfhl-toast,.sfhl-new-match td{transition:none;animation:none}}
   `;
   (document.head || document.documentElement).appendChild(styleEl);
 
@@ -1512,29 +1672,31 @@
           </div>
         </div>
       </div>
-      <div class="sfhl-tabs">
-        <div class="sfhl-tab active" data-tab="rules"><svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M20.59 13.41l-7.17 7.17a2 2 0 0 1-2.83 0L2 12V2h10l8.59 8.59a2 2 0 0 1 0 2.82z"/><line x1="7" y1="7" x2="7.01" y2="7"/></svg><span>Markierung</span><span class="sfhl-tab-badge sfhl-rules-count">0</span></div>
-        <div class="sfhl-tab" data-tab="snippets"><svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/><line x1="16" y1="13" x2="8" y2="13"/><line x1="16" y1="17" x2="8" y2="17"/><polyline points="10 9 9 9 8 9"/></svg><span>Snippets</span><span class="sfhl-tab-badge sfhl-snip-count">0</span></div>
-        <div class="sfhl-tab" data-tab="doku"><svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M2 3h6a4 4 0 0 1 4 4v14a3 3 0 0 0-3-3H2z"/><path d="M22 3h-6a4 4 0 0 0-4 4v14a3 3 0 0 1 3-3h7z"/></svg><span>Doku</span><span class="sfhl-tab-badge sfhl-doku-count-badge">0</span></div>
-        <div class="sfhl-tab" data-tab="refresh"><svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="23 4 23 10 17 10"/><polyline points="1 20 1 14 7 14"/><path d="M3.51 9a9 9 0 0 1 14.85-3.36L23 10M1 14l4.64 4.36A9 9 0 0 0 20.49 15"/></svg><span>Aktualisierung</span></div>
+      <div class="sfhl-tabs" role="tablist">
+        <div class="sfhl-tab active" role="tab" data-tab="rules"><svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M20.59 13.41l-7.17 7.17a2 2 0 0 1-2.83 0L2 12V2h10l8.59 8.59a2 2 0 0 1 0 2.82z"/><line x1="7" y1="7" x2="7.01" y2="7"/></svg><span>Markierung</span><span class="sfhl-tab-badge sfhl-rules-count">0</span></div>
+        <div class="sfhl-tab" role="tab" data-tab="snippets"><svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/><line x1="16" y1="13" x2="8" y2="13"/><line x1="16" y1="17" x2="8" y2="17"/><polyline points="10 9 9 9 8 9"/></svg><span>Snippets</span><span class="sfhl-tab-badge sfhl-snip-count">0</span></div>
+        <div class="sfhl-tab" role="tab" data-tab="doku"><svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M2 3h6a4 4 0 0 1 4 4v14a3 3 0 0 0-3-3H2z"/><path d="M22 3h-6a4 4 0 0 0-4 4v14a3 3 0 0 1 3-3h7z"/></svg><span>Doku</span><span class="sfhl-tab-badge sfhl-doku-count-badge">0</span></div>
       </div>
     </div>
 
+    <div class="sfhl-case-card" hidden></div>
+    <div class="sfhl-watch-note" role="status" hidden></div>
+
     <!-- ===== Markierung Tab ===== -->
     <div class="sfhl-tab-content active" data-tab="rules">
-      <div class="sfhl-feat-bar sfhl-rules-feat-bar"><label class="sfhl-tgl" style="flex-shrink:0"><input type="checkbox" class="sfhl-rules-enabled"><span class="sl"></span></label><span class="sfhl-feat-bar-label">Markierung aktiv</span><span style="flex:1"></span></div>
+      <div class="sfhl-feat-bar sfhl-rules-feat-bar"><label class="sfhl-tgl" style="flex-shrink:0"><input type="checkbox" class="sfhl-rules-enabled"><span class="sl"></span></label><span class="sfhl-feat-bar-label">Markierung aktiv</span><span style="flex:1"></span><button type="button" class="sfhl-btn-sm sfhl-rule-view" title="Nach Ordnern sortiert oder in der Reihenfolge, in der die Regeln geprüft werden"></button></div>
       <div class="sfhl-search"><input type="text" placeholder="Regeln durchsuchen\u2026" class="sfhl-search-input"><span class="sfhl-search-clear" role="button" title="L\u00f6schen">\u2715</span></div>
       <div class="sfhl-colhdr"><div></div><div title="Priorität: 1 = wird zuerst geprüft. Zahl anklicken und ändern zum Umsortieren.">Prio</div><div>Stichwort</div><div>Farbe</div><div>Aktionen</div></div>
       <div class="sfhl-list"></div>
       <div class="sfhl-add-bar"><div class="sfhl-add-toggle" role="button"><svg viewBox="0 0 24 24"><line x1="12" y1="5" x2="12" y2="19"/><line x1="5" y1="12" x2="19" y2="12"/></svg>Neue Regel</div><div class="sfhl-folder-add-btn" role="button"><svg viewBox="0 0 24 24" style="width:13px;height:13px;stroke:currentColor;fill:none;stroke-width:2;flex-shrink:0"><path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"/></svg>Ordner</div></div>
       <div class="sfhl-add-form">
         <div class="sfhl-add-row">
-          <input type="text" placeholder="Begriff | A + B | !nicht | /regex/" class="sfhl-new-term" title="Operatoren:&#10;  A + B  = AND (beide müssen vorkommen)&#10;  A | B  = OR (mindestens eins)&#10;  !text  = NICHT (darf nicht vorkommen)&#10;  /regex/i = Regulärer Ausdruck&#10;&#10;Beispiel: SLA + dringend | urgent">
-          <div class="sfhl-sw sfhl-add-sw" style="margin:0 auto" data-color="#e6ffe6"><div class="sfhl-sw-fill" style="background:#e6ffe6"></div><input type="color" value="#e6ffe6" class="sfhl-new-color"></div>
+          <input type="text" placeholder="z.B. dringend oder Status=Neu" class="sfhl-new-term" title="Operatoren:&#10;  A + B  = AND (beide müssen vorkommen)&#10;  A | B  = OR (mindestens eins)&#10;  !text  = NICHT (darf nicht vorkommen)&#10;  /regex/i = Regulärer Ausdruck&#10;  Status=Neu  = nur in dieser Spalte&#10;  Alter > 4h, Frist < 1h = Zeit&#10;&#10;Beispiel: SLA + dringend | urgent">
+          <div class="sfhl-sw sfhl-add-sw" title="Farbe wählen" style="margin:0 auto" data-color="#e6ffe6"><div class="sfhl-sw-fill" style="background:#e6ffe6"></div><input type="color" value="#e6ffe6" class="sfhl-new-color"></div>
         </div>
         <div class="sfhl-add-acts">
           <div class="sfhl-match-badge">Treffer: <span class="num">0</span></div>
-          <div style="display:flex;gap:6px"><div class="sfhl-btn-sm sfhl-add-cancel" role="button">Abbrechen</div><div class="sfhl-btn-sm sfhl-btn-primary sfhl-add-save" role="button">Hinzuf\u00fcgen</div></div>
+          <div style="display:flex;gap:6px"><button type="button" class="sfhl-btn-sm sfhl-add-cancel">Abbrechen</button><button type="button" class="sfhl-btn-sm sfhl-btn-primary sfhl-add-save">Hinzuf\u00fcgen</button></div>
         </div>
       </div>
     </div>
@@ -1569,21 +1731,20 @@
               <button class="sfhl-rtb sfhl-rtb-link" title="Link einf\u00fcgen"><svg viewBox="0 0 24 24"><path d="M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71"/><path d="M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71"/></svg></button>
               <button class="sfhl-rtb sfhl-rtb-clear" title="Formatierung entfernen"><svg viewBox="0 0 24 24"><path d="M6 13.87A4 4 0 0 1 7.41 6h8.18M18 12v6M6 18h8"/><line x1="2" y1="2" x2="22" y2="22"/></svg></button>
               <div class="sfhl-rte-divider"></div>
-              <button class="sfhl-rtb sfhl-rtb-placeholder" title="Platzhalter einf\u00fcgen" style="font-size:11px;font-weight:700;letter-spacing:-.3px">{x}</button>
+              <button class="sfhl-rtb sfhl-rtb-placeholder" title="Platzhalter einf\u00fcgen" style="font-size:12px;font-weight:700;letter-spacing:-.3px">{x}</button>
               <button class="sfhl-rtb sfhl-rtb-markdown sfhl-rtb-md" title="Markdown importieren (wird in HTML konvertiert)">MD</button>
               <div class="sfhl-rte-divider"></div>
-              <select class="sfhl-rtb-snip-insert" title="Vorlage einf\u00fcgen" style="height:26px;font-size:11px;border:1px solid #e5e7eb;border-radius:4px;padding:0 4px;cursor:pointer;max-width:110px"><option value="">+ Vorlage</option></select>
+              <select class="sfhl-rtb-snip-insert" title="Vorlage einf\u00fcgen" style="height:26px;font-size:12px;border:1px solid #e5e7eb;border-radius:4px;padding:0 4px;cursor:pointer;max-width:110px"><option value="">+ Vorlage</option></select>
             </div>
             <div class="sfhl-editor-content sfhl-rte-body" contenteditable="true" spellcheck="true" lang="de"></div>
           </div>
-          <textarea class="sfhl-ed-body" style="display:none" wrap="off"></textarea>
         </div>
-        <div style="display:flex;justify-content:space-between;align-items:center;margin-top:3px"><span class="sfhl-spell-lang" data-lang="de">🔤 Sprachprüfung: DE</span><span class="sfhl-counter"></span></div>
-        <div style="font-size:10px;color:#9ca3af;margin-top:4px">Platzhalter per <b>{x}</b>-Button oben einf\u00fcgen. Cursor-Position: {|}</div>
-        <div class="sfhl-var-hint">Eingabe-Variable: <code style="background:#f3e8ff;padding:0 3px;border-radius:2px">{eingabe:Beschriftung}</code> → fragt beim Einfügen nach dem Wert (#45)</div>
+        <div style="display:flex;justify-content:space-between;align-items:center;margin-top:3px"><span class="sfhl-spell-lang" data-lang="de">Rechtschreibung: DE</span><span class="sfhl-counter"></span></div>
+        <div style="font-size:12px;color:#5b6472;margin-top:4px">Platzhalter mit <b>{x}</b> einfügen. <code>{|}</code> setzt den Cursor an diese Stelle.</div>
+        <div class="sfhl-var-hint">Nachfragen beim Einfügen: <code>{eingabe:Termin}</code> oder <code>{auswahl:Weg:Telefon|Teams}</code></div>
         <div class="sfhl-ed-foot">
-          <div class="sfhl-btn-sm sfhl-ed-cancel" role="button">Abbrechen</div>
-          <div style="display:flex;gap:6px"><div class="sfhl-btn-sm sfhl-ed-delete danger" role="button" style="display:none;color:#dc2626">L\u00f6schen</div><div class="sfhl-btn-sm sfhl-ed-duplicate" role="button" style="display:none">Duplizieren</div><div class="sfhl-btn-sm sfhl-btn-primary sfhl-ed-save" role="button">Speichern</div></div>
+          <button type="button" class="sfhl-btn-sm sfhl-ed-cancel">Abbrechen</button>
+          <div style="display:flex;gap:6px"><button type="button" class="sfhl-btn-sm sfhl-ed-delete danger" style="display:none;color:#b91c1c">L\u00f6schen</button><button type="button" class="sfhl-btn-sm sfhl-ed-duplicate" style="display:none">Duplizieren</button><button type="button" class="sfhl-btn-sm sfhl-btn-primary sfhl-ed-save">Speichern</button></div>
         </div>
       </div>
     </div>
@@ -1613,33 +1774,8 @@
         <input type="text" class="sfhl-doku-f-url" placeholder="URL mit %s (z.B. https://example.com/?q=%s)" maxlength="500">
         <input type="text" class="sfhl-doku-f-cat" list="sfhl-doku-cat-list" placeholder="Ordner (optional)" maxlength="60"><datalist id="sfhl-doku-cat-list"></datalist>
         <div class="sfhl-doku-form-acts">
-          <div class="sfhl-btn-sm sfhl-doku-f-cancel" role="button">Abbrechen</div>
-          <div class="sfhl-btn-sm sfhl-btn-primary sfhl-doku-f-save" role="button">Speichern</div>
-        </div>
-      </div>
-    </div>
-
-    <!-- ===== Aktualisierung Tab ===== -->
-    <div class="sfhl-tab-content" data-tab="refresh">
-      <div class="sfhl-refresh-body">
-        <div class="sfhl-rf-card">
-          <h3>Auto-Refresh</h3>
-          <div class="rfr"><label>Auto-Refresh</label><span class="sfhl-tgl"><input type="checkbox" class="sfhl-rf-enabled"><span class="sl"></span></span><span class="sfhl-sp" style="margin-left:8px"></span></div>
-          <div class="rfr"><label>Intervall</label><input type="number" min="5" step="5" class="sfhl-rf-secs" placeholder="60"><label>Sekunden</label></div>
-          <div class="sfhl-rf-presets">
-            <span class="sfhl-rf-preset" data-secs="30">30s</span>
-            <span class="sfhl-rf-preset" data-secs="60">1 min</span>
-            <span class="sfhl-rf-preset" data-secs="120">2 min</span>
-            <span class="sfhl-rf-preset" data-secs="300">5 min</span>
-          </div>
-          <p style="font-size:11px;color:#9ca3af;margin-top:8px;margin-bottom:0">Nur auf Case-Listenseiten aktiv. Countdown erscheint im SF-Refresh-Button.</p>
-        </div>
-        <div class="sfhl-rf-ring-wrap">
-          <div class="sfhl-rf-ring">
-            <svg viewBox="0 0 100 100"><circle class="sfhl-rf-ring-bg" cx="50" cy="50" r="42"/><circle class="sfhl-rf-ring-prog" cx="50" cy="50" r="42"/></svg>
-            <span class="sfhl-rf-ring-lbl">–</span>
-          </div>
-          <span class="sfhl-rf-ring-status"></span>
+          <button type="button" class="sfhl-btn-sm sfhl-doku-f-cancel">Abbrechen</button>
+          <button type="button" class="sfhl-btn-sm sfhl-btn-primary sfhl-doku-f-save">Speichern</button>
         </div>
       </div>
     </div>
@@ -1649,53 +1785,93 @@
       <div class="sfhl-settings-body">
         <div class="sfhl-set-section">
           <h3>Allgemein</h3>
-          <div class="sfhl-set-row2"><label>Trigger-Prefix</label><select class="sfhl-set-prefix">${PREFIXES.map(p=>`<option value="${p}">${p}</option>`).join('')}</select></div>
           <div class="sfhl-set-row2"><label>Dein Name</label><input type="text" class="sfhl-set-uname" placeholder="Max Mustermann"></div>
-          <div class="sfhl-set-row2"><label>Snippet-Sprache</label><select class="sfhl-set-lang"><option value="de">Deutsch</option><option value="en">English</option></select></div>
-          <div class="sfhl-set-row2"><label>Button</label><select class="sfhl-set-btnpos"><option value="floating">Schwebend (unten rechts)</option><option value="header">SF-Kopfleiste</option></select></div>
-          <p style="font-size:11px;color:#9ca3af;margin-top:6px">Tipp: <code>;;en</code> zeigt vorübergehend die EN-Snippet-Varianten, <code>;;de</code> die deutschen. Das Panel öffnet immer auch mit <code>Alt+R</code>.</p>
+          <div class="sfhl-set-row2"><label>Kürzel beginnt mit</label><select class="sfhl-set-prefix">${PREFIXES.map(p=>`<option value="${p}">${p}</option>`).join('')}</select></div>
+          <div class="sfhl-set-row2"><label>Snippet-Sprache</label><select class="sfhl-set-lang"><option value="auto">Automatisch aus dem Case</option><option value="de">Deutsch</option><option value="en">Englisch</option></select></div>
+          <div class="sfhl-set-row2"><label>SF-Tools-Knopf</label><select class="sfhl-set-btnpos"><option value="header">Salesforce-Kopfleiste</option><option value="floating">Schwebend unten rechts</option></select></div>
+          <p class="sfhl-note">Automatisch nutzt das Feld „Kommunikationssprache“. Für ein einzelnes Snippet geht auch <code>;;en gruss</code> oder <code>;;de gruss</code>.</p>
         </div>
         <div class="sfhl-set-section">
-          <h3>E-Mail Bausteine</h3>
-          <div class="sfhl-set-row2"><label>Auto-Wrap</label><span class="sfhl-tgl"><input type="checkbox" class="sfhl-wrap-enabled"><span class="sl"></span></span><span style="font-size:11px;color:#6b7280;margin-left:6px">Anrede + Signatur automatisch einf\u00fcgen</span></div>
+          <h3>Auto-Refresh der Case-Liste</h3>
+          <div class="sfhl-set-row2"><label>Auto-Refresh</label><span class="sfhl-tgl"><input type="checkbox" class="sfhl-rf-enabled"><span class="sl"></span></span><span class="sfhl-set-hint"><span class="sfhl-sp"></span></span></div>
+          <div class="sfhl-set-row2 rfr"><label>Intervall in Sekunden</label><input type="number" min="5" step="5" class="sfhl-rf-secs" placeholder="60"></div>
+          <div class="sfhl-rf-presets">
+            <button type="button" class="sfhl-rf-preset" data-secs="30">30 s</button>
+            <button type="button" class="sfhl-rf-preset" data-secs="60">1 min</button>
+            <button type="button" class="sfhl-rf-preset" data-secs="120">2 min</button>
+            <button type="button" class="sfhl-rf-preset" data-secs="300">5 min</button>
+          </div>
+          <p class="sfhl-note sfhl-rf-status"></p>
+        </div>
+        <div class="sfhl-set-section">
+          <h3>Alarm</h3>
+          <div class="sfhl-set-row2"><label>Tab-Titel blinkt</label><span class="sfhl-tgl"><input type="checkbox" class="sfhl-sla-blink"><span class="sl"></span></span><span class="sfhl-set-hint"></span></div>
+          <div class="sfhl-set-row2"><label>Ton</label><span class="sfhl-tgl"><input type="checkbox" class="sfhl-sla-sound"><span class="sl"></span></span><span class="sfhl-set-hint"></span></div>
+          <div class="sfhl-set-row2"><label>Benachrichtigung</label><span class="sfhl-tgl"><input type="checkbox" class="sfhl-sla-notify"><span class="sl"></span></span><span class="sfhl-set-hint">auf dem Desktop</span></div>
+          <p class="sfhl-note">Meldet neue Treffer von Regeln mit eingeschalteter Glocke. Der Alarm läuft nur, solange die Case-Liste mit Auto-Refresh in einem Browser-Tab offen ist. Lass sie am besten in einem eigenen Tab. Für verbindliche SLA-Fristen reicht ein Browser-Skript nicht aus.</p>
+        </div>
+        <div class="sfhl-set-section">
+          <h3>Case-Liste</h3>
+          <div class="sfhl-set-row2"><label>Regelname in der Zeile</label><span class="sfhl-tgl"><input type="checkbox" class="sfhl-tag-enabled"><span class="sl"></span></span><span class="sfhl-set-hint">hilft, wenn Farben schwer zu unterscheiden sind</span></div>
+          <div class="sfhl-set-row2"><label>Mehrfachfälle zeigen</label><span class="sfhl-tgl"><input type="checkbox" class="sfhl-dupes-enabled"><span class="sl"></span></span><span class="sfhl-set-hint">Zahl neben gleicher Firma oder Seriennummer</span></div>
+          <div class="sfhl-set-row2"><label>Farb-Legende</label><span class="sfhl-tgl"><input type="checkbox" class="sfhl-legend-enabled"><span class="sl"></span></span><span class="sfhl-set-hint">über der Liste</span></div>
+          <div class="sfhl-set-row2"><label>Regel aus Auswahl</label><span class="sfhl-tgl"><input type="checkbox" class="sfhl-selrule-enabled"><span class="sl"></span></span><span class="sfhl-set-hint">Text in der Liste markieren und Regel anlegen</span></div>
+        </div>
+        <div class="sfhl-set-section">
+          <h3>Anrede und Signatur</h3>
+          <div class="sfhl-set-row2"><label>Automatisch ergänzen</label><span class="sfhl-tgl"><input type="checkbox" class="sfhl-wrap-enabled"><span class="sl"></span></span><span class="sfhl-set-hint"></span></div>
+          <div class="sfhl-set-row2"><label>Wo</label><select class="sfhl-wrap-scope"><option value="mail">Nur im E-Mail-Editor</option><option value="all">In allen mehrzeiligen Feldern</option></select></div>
           <div class="sfhl-set-row2"><label>Anrede</label><select class="sfhl-wrap-anrede"></select></div>
           <div class="sfhl-set-row2"><label>Signatur</label><select class="sfhl-wrap-sig"></select></div>
-          <p style="font-size:11px;color:#9ca3af;margin-top:6px">Wenn aktiv, wird beim Einf\u00fcgen eines Snippets automatisch die Anrede davor und die Signatur danach eingef\u00fcgt. Gilt nicht wenn das Snippet selbst die Anrede oder Signatur ist.</p>
+          <p class="sfhl-note">Umschalt+Enter fügt ein Snippet ohne Anrede und Signatur ein.</p>
         </div>
         <div class="sfhl-set-section">
-          <h3>Liste</h3>
-          <div class="sfhl-set-row2"><label>Farb-Legende</label><span class="sfhl-tgl"><input type="checkbox" class="sfhl-legend-enabled"><span class="sl"></span></span><span style="font-size:11px;color:#6b7280;margin-left:6px">Legende der aktiven Markierungen \u00fcber der Case-Liste</span></div>
-          <div class="sfhl-set-row2"><label>Regel aus Auswahl</label><span class="sfhl-tgl"><input type="checkbox" class="sfhl-selrule-enabled"><span class="sl"></span></span><span style="font-size:11px;color:#6b7280;margin-left:6px">Listentext markieren \u2192 Schaltfl\u00e4che \u201eRegel aus Auswahl"</span></div>
+          <h3>Angaben erfragen</h3>
+          <p class="sfhl-note">Eine Angabe pro Zeile, Englisch nach einem senkrechten Strich.</p>
+          <textarea class="sfhl-set-missing" rows="6" aria-label="Angaben erfragen"></textarea>
         </div>
         <div class="sfhl-set-section">
-          <h3>Karten / Route</h3>
-          <div class="sfhl-set-row2"><label>Meine Adresse</label><input type="text" class="sfhl-set-homeaddr" placeholder="Musterstra\u00dfe 1, 12345 Musterstadt" maxlength="200"></div>
-          <p style="font-size:11px;color:#9ca3af;margin-top:6px">Adresse in Salesforce markieren \u2192 \u201e\ud83d\uddfa\ufe0f GMaps\u201c sucht sie in Google Maps, \u201e\ud83d\ude97 Route\u201c plant die Route von deiner Adresse dorthin. Die Adresse wird nur lokal gespeichert. Beide Shortcuts h\u00e4ngen am \u201eLookup aktiv\u201c-Schalter im Doku-Tab.</p>
+          <h3>Karten und Route</h3>
+          <div class="sfhl-set-row2"><label>Meine Adresse</label><input type="text" class="sfhl-set-homeaddr" placeholder="Musterstraße 1, 12345 Musterstadt" maxlength="200"></div>
+          <p class="sfhl-note">Startpunkt für „Route“, wenn du eine Adresse markierst. Sie bleibt in diesem Browser und geht erst beim Klick auf „Route“ an Google.</p>
         </div>
         <div class="sfhl-set-section">
-          <h3>SLA-Alarm</h3>
-          <div class="sfhl-set-row2"><label>Tab-Blinken</label><span class="sfhl-tgl"><input type="checkbox" class="sfhl-sla-blink"><span class="sl"></span></span><span style="font-size:11px;color:#6b7280;margin-left:6px">Tab-Titel blinkt bei neuem Treffer</span></div>
-          <div class="sfhl-set-row2"><label>Ton</label><span class="sfhl-tgl"><input type="checkbox" class="sfhl-sla-sound"><span class="sl"></span></span><span style="font-size:11px;color:#6b7280;margin-left:6px">Kurzer Signalton</span></div>
-          <div class="sfhl-set-row2"><label>Benachrichtigung</label><span class="sfhl-tgl"><input type="checkbox" class="sfhl-sla-notify"><span class="sl"></span></span><span style="font-size:11px;color:#6b7280;margin-left:6px">Desktop-Benachrichtigung</span></div>
-          <p style="font-size:11px;color:#9ca3af;margin-top:6px">Greift, wenn der Auto-Refresh einen <b>neuen</b> Treffer einer Regel mit aktiviertem <span style="color:#dc2626">\ud83d\udd14</span>-Alarm findet. Alarm pro Regel \u00fcber das Glocken-Symbol in der Markierungs-Liste schalten.</p>
+          <h3>Feldzuordnung</h3>
+          <p class="sfhl-note">Nur nötig, wenn ein Platzhalter leer bleibt oder den falschen Wert nimmt. Trage ein, wie das Feld bei euch im Case heißt. Mehrere Namen mit Komma trennen.</p>
+          <details class="sfhl-map"><summary>Felder anpassen</summary>
+${Object.entries(FIELD_DEFAULTS).map(([k, f]) => `<div class="sfhl-set-row2"><label>${f.name}</label><input type="text" data-map="${k}" placeholder="${f.l.slice(0, 3).join(', ')}"></div>`).join('')}
+          </details>
         </div>
         <div class="sfhl-set-section">
-          <h3>Backup</h3>
+          <h3>Sichern und teilen</h3>
           <div class="sfhl-set-actions">
-            <div class="sfhl-btn-sm sfhl-act-export" role="button">\u2193 Alles exportieren</div>
-            <div class="sfhl-btn-sm sfhl-act-export-rules" role="button">\u2193 Markierungen</div>
-            <div class="sfhl-btn-sm sfhl-act-export-snips" role="button">\u2193 Snippets</div>
-            <div class="sfhl-btn-sm sfhl-act-export-doku" role="button">\u2193 Doku-Links</div>
-            <div class="sfhl-btn-sm sfhl-act-import" role="button">\u2191 Datei importieren</div>
+            <button type="button" class="sfhl-btn-sm sfhl-act-export">Mein Backup</button>
+            <button type="button" class="sfhl-btn-sm sfhl-act-export-team">Für Kollegen</button>
+            <button type="button" class="sfhl-btn-sm sfhl-act-import">Datei importieren</button>
           </div>
-          <p style="font-size:11px;color:#9ca3af;margin-top:6px">\u201eAlles exportieren\u201c sichert Regeln, Snippets, Doku-Links und Einstellungen. Import ersetzt die bestehenden Daten.</p>
+          <p class="sfhl-note">„Mein Backup“ enthält auch Name, Adresse und Einstellungen. „Für Kollegen“ enthält nur Regeln, Snippets und Doku-Links und zählt den Stand hoch. Beim Übernehmen bleiben eigene Einträge unverändert.</p>
+          <div class="sfhl-set-actions">
+            <button type="button" class="sfhl-btn-sm sfhl-act-export-rules">Nur Regeln</button>
+            <button type="button" class="sfhl-btn-sm sfhl-act-export-snips">Nur Snippets</button>
+            <button type="button" class="sfhl-btn-sm sfhl-act-export-doku">Nur Doku-Links</button>
+          </div>
         </div>
         <div class="sfhl-set-section">
-          <h3>Zur\u00fccksetzen</h3>
+          <h3>Automatische Sicherungen</h3>
+          <div class="sfhl-backup-list"></div>
+        </div>
+        <div class="sfhl-set-section">
+          <h3>Hilfe bei Problemen</h3>
           <div class="sfhl-set-actions">
-            <div class="sfhl-btn-danger sfhl-act-reset-rules" role="button">Markierungen zur\u00fccksetzen</div>
-            <div class="sfhl-btn-danger sfhl-act-reset-snips" role="button">Snippets zur\u00fccksetzen</div>
-            <div class="sfhl-btn-danger sfhl-act-reset" role="button">Alles zur\u00fccksetzen</div>
+            <button type="button" class="sfhl-btn-sm sfhl-act-diag">Diagnose anzeigen</button>
+          </div>
+        </div>
+        <div class="sfhl-set-section">
+          <h3>Zurücksetzen</h3>
+          <div class="sfhl-set-actions">
+            <button type="button" class="sfhl-btn-sm sfhl-btn-danger sfhl-act-reset-rules">Regeln</button>
+            <button type="button" class="sfhl-btn-sm sfhl-btn-danger sfhl-act-reset-snips">Snippets</button>
+            <button type="button" class="sfhl-btn-sm sfhl-btn-danger sfhl-act-reset">Alles</button>
           </div>
         </div>
       </div>
@@ -1705,165 +1881,34 @@
     <div class="sfhl-tab-content" data-tab="help">
       <div class="sfhl-settings-body" style="padding:0">
         <div class="sfhl-help-acc">
-
           <div class="sfhl-help-sec sfhl-open">
-            <div class="sfhl-help-hdr">
-              <div class="sfhl-help-dot" style="background:#0176d3"></div>
-              <span class="sfhl-help-lbl">\u00dcberblick</span>
-              <svg class="sfhl-help-chv" viewBox="0 0 12 12"><polyline points="2,4 6,8 10,4"/></svg>
-            </div>
-            <div class="sfhl-help-bdy"><div class="sfhl-help-inn">
-              <p>Dieses Tool erweitert Salesforce Lightning um vier Hauptfunktionen: <b>Zeilen-Markierung</b> in Case-Listen, <b>Text-Snippets</b> mit Platzhaltern, <b>Ger\u00e4te-Doku-Lookup</b> und <b>Auto-Refresh</b> mit Countdown.</p>
-              <p>Die Tabs <b>Markierung</b>, <b>Snippets</b> und <b>Doku</b> sind gleich aufgebaut: oben ein Ein/Aus-Schalter f\u00fcr die ganze Funktion und ein Suchfeld, unten die Buttons zum Anlegen von Eintr\u00e4gen und Ordnern.</p>
-              <p>Das Panel \u00f6ffnet sich mit dem <b>SF Tools</b>-Button unten rechts oder mit <code>Alt+R</code>. Die Breite l\u00e4sst sich am linken Rand per Drag &amp; Drop ver\u00e4ndern.</p>
-            </div></div>
+            <div class="sfhl-help-hdr"><div class="sfhl-help-dot" style="background:#0176d3"></div><span class="sfhl-help-lbl">Überblick</span><svg class="sfhl-help-chv" viewBox="0 0 12 12"><polyline points="2,4 6,8 10,4"/></svg></div>
+            <div class="sfhl-help-bdy"><div class="sfhl-help-inn"><p>Das Panel öffnest du mit dem Stift-Symbol in der Salesforce-Kopfleiste oder mit <code>Alt+R</code>. Am linken Rand lässt sich die Breite ziehen.</p><p>Der Punkt am Symbol zeigt die Überwachung der Liste: grün läuft, gelb ruht oder braucht Hilfe, grau ist aus.</p><p>Ist ein Case offen, steht oben im Panel die Case-Karte: Doku-Links zu diesem Gerät, Kopfdaten kopieren, fehlende Angaben erfragen und Wiedervorlage.</p></div></div>
           </div>
-
           <div class="sfhl-help-sec">
-            <div class="sfhl-help-hdr">
-              <div class="sfhl-help-dot" style="background:#f59e0b"></div>
-              <span class="sfhl-help-lbl">Markierung (Regeln)</span>
-              <svg class="sfhl-help-chv" viewBox="0 0 12 12"><polyline points="2,4 6,8 10,4"/></svg>
-            </div>
-            <div class="sfhl-help-bdy"><div class="sfhl-help-inn">
-              <p>Markiert Zeilen in Case-Listen farbig. Regeln werden in der Reihenfolge gepr\u00fcft \u2014 die <b>erste passende Regel</b> gewinnt.</p>
-              <p><b>Priorit\u00e4t:</b> Die Zahl links neben jeder Regel zeigt die Pr\u00fcf-Reihenfolge (1 = zuerst). Zahl anklicken, neue Position eintippen, Enter \u2014 die Regel wird global umsortiert, auch \u00fcber Ordnergrenzen hinweg.</p>
-              <table class="sfhl-help-tbl">
-                <tr><th>Operator</th><th>Bedeutung</th><th>Beispiel</th></tr>
-                <tr><td><code>Begriff</code></td><td>Textsuche (case-insensitive)</td><td><code>dringend</code></td></tr>
-                <tr><td><code>A + B</code></td><td>UND: beide m\u00fcssen vorkommen</td><td><code>SLA + dringend</code></td></tr>
-                <tr><td><code>A | B</code></td><td>ODER: mindestens einer</td><td><code>urgent | eilig</code></td></tr>
-                <tr><td><code>!text</code></td><td>NICHT: darf nicht vorkommen</td><td><code>SLA + !closed</code></td></tr>
-                <tr><td><code>/regex/i</code></td><td>Regul\u00e4rer Ausdruck</td><td><code>/Fehler\s*\d+/i</code></td></tr>
-                <tr><td><code>Spalte=Wert</code></td><td>Nur in dieser Spalte suchen</td><td><code>Status=Neu</code></td></tr>
-              </table>
-              <p style="font-size:11px;color:#9ca3af"><code>Spalte=Wert</code> pr\u00fcft nur die Zelle, deren Spalten\u00fcberschrift den Namen enth\u00e4lt \u2014 kombinierbar: <code>Status=Neu + dringend</code>.</p>
-              <p><b>Ordner:</b> Regeln lassen sich in Ordnern gruppieren. \u201eOrdner\u201c-Button erstellt einen neuen Ordner, Regeln per Drag &amp; Drop hineinziehen.</p>
-              <p><b>Regel aus Auswahl:</b> Text in der Case-Liste markieren \u2192 die Schaltfl\u00e4che \u201eRegel aus Auswahl\u201c legt daraus direkt eine Regel an (abschaltbar unter Einstellungen \u2192 Liste).</p>
-              <p><b>SLA-Alarm:</b> Das Glocken-Symbol an einer Regel meldet neue Treffer nach dem Auto-Refresh \u2014 per Tab-Blinken, Ton oder Desktop-Benachrichtigung (Einstellungen \u2192 SLA-Alarm).</p>
-              <p><b>Farb-Legende:</b> Zeigt die aktiven Markierungen \u00fcber der Case-Liste (Einstellungen \u2192 Liste).</p>
-            </div></div>
+            <div class="sfhl-help-hdr"><div class="sfhl-help-dot" style="background:#b45309"></div><span class="sfhl-help-lbl">Markierung (Regeln)</span><svg class="sfhl-help-chv" viewBox="0 0 12 12"><polyline points="2,4 6,8 10,4"/></svg></div>
+            <div class="sfhl-help-bdy"><div class="sfhl-help-inn"><p>Die Regeln werden von Position 1 an geprüft. Die <b>erste passende Regel</b> bestimmt die Farbe. „Ansicht: Priorität“ zeigt diese Reihenfolge ohne Ordner. Zum Umsortieren ziehen oder die Zahl ändern.</p><table class="sfhl-help-tbl"><tr><td><code>dringend</code></td><td>Text kommt vor, Groß- und Kleinschreibung egal</td></tr><tr><td><code>SLA + dringend</code></td><td>beides kommt vor</td></tr><tr><td><code>urgent | eilig</code></td><td>eines davon kommt vor</td></tr><tr><td><code>SLA + !closed</code></td><td>„closed“ kommt nicht vor</td></tr><tr><td><code>Status=Neu</code></td><td>nur in dieser Spalte</td></tr><tr><td><code>Alter > 4h</code></td><td>älter als 4 Stunden, auch <code>30min</code> oder <code>2t</code></td></tr><tr><td><code>Frist < 1h</code></td><td>weniger als 1 Stunde übrig oder überfällig</td></tr><tr><td><code>/Fehler\\s*\\d+/i</code></td><td>regulärer Ausdruck</td></tr></table><p>Für Alter und Frist muss die Liste eine passende Spalte zeigen, zum Beispiel „Eröffnet am“ oder „Fällig am“. Du kannst auch den genauen Spaltennamen verwenden.</p><p><b>Glocke:</b> meldet neue Treffer, auch wenn eine höhere Regel die Farbe bestimmt. <b>Drei Punkte:</b> Ordner wechseln, auf eine Listenansicht begrenzen, löschen.</p></div></div>
           </div>
-
           <div class="sfhl-help-sec">
-            <div class="sfhl-help-hdr">
-              <div class="sfhl-help-dot" style="background:#10b981"></div>
-              <span class="sfhl-help-lbl">Snippets / Textbausteine</span>
-              <svg class="sfhl-help-chv" viewBox="0 0 12 12"><polyline points="2,4 6,8 10,4"/></svg>
-            </div>
-            <div class="sfhl-help-bdy"><div class="sfhl-help-inn">
-              <p>Tippe <code>;;</code> (oder deinen Trigger-Prefix) in ein beliebiges Textfeld. Das Dropdown \u00f6ffnet sich und filtert beim Weitertippen.</p>
-              <p><b>Navigation:</b> <code>\u2191\u2193</code> ausw\u00e4hlen &nbsp;&middot;&nbsp; <code>Enter</code>/<code>Tab</code> einf\u00fcgen &nbsp;&middot;&nbsp; <code>Esc</code> schlie\u00dfen</p>
-              <p><b>Sprache:</b> <code>;;en gruss</code> zeigt EN-Variante &nbsp;&middot;&nbsp; <code>;;de gruss</code> zeigt DE-Variante</p>
-              <p><b>Platzhalter:</b></p>
-              <table class="sfhl-help-tbl">
-                <tr><th>Platzhalter</th><th>Wert</th></tr>
-                <tr><td><code>{name}</code></td><td>Dein Name (aus Einstellungen)</td></tr>
-                <tr><td><code>{datum}</code> / <code>{uhrzeit}</code></td><td>Heutiges Datum / Uhrzeit</td></tr>
-                <tr><td><code>{case}</code> / <code>{betreff}</code></td><td>Vorgangsnummer / Betreff</td></tr>
-                <tr><td><code>{anrede}</code> / <code>{nachname}</code></td><td>Anrede / Nachname des Kontakts</td></tr>
-                <tr><td><code>{kontakt}</code> / <code>{telefon}</code></td><td>Voller Name / Telefon des Kontakts</td></tr>
-                <tr><td><code>{firma}</code></td><td>Firmenname (Account)</td></tr>
-                <tr><td><code>{seriennummer}</code></td><td>Seriennummer aus dem Case</td></tr>
-                <tr><td><code>{|}</code></td><td>Cursor-Position nach Einf\u00fcgen</td></tr>
-                <tr><td><code>{eingabe:Text}</code></td><td>Fragt interaktiv nach dem Wert</td></tr>
-                <tr><td><code>{!Case.Subject}</code></td><td>SF Merge-Feld (DOM-basiert)</td></tr>
-              </table>
-              <p><b>Auto-Wrap</b> (in Einstellungen): F\u00fcgt automatisch Anrede und Signatur um jeden Textbaustein.</p>
-              <p><b>Ordner:</b> Snippets lassen sich \u00fcber das Feld \u201eOrdner\u201c im Editor oder den \u201eOrdner\u201c-Button gruppieren. Sortieren per \u25b2\u25bc, Umbenennen per Doppelklick, leere Ordner l\u00f6schen per \u2715. Weitere Features: Favoriten, Duplizieren.</p>
-            </div></div>
+            <div class="sfhl-help-hdr"><div class="sfhl-help-dot" style="background:#047857"></div><span class="sfhl-help-lbl">Snippets</span><svg class="sfhl-help-chv" viewBox="0 0 12 12"><polyline points="2,4 6,8 10,4"/></svg></div>
+            <div class="sfhl-help-bdy"><div class="sfhl-help-inn"><p>Tippe <code>;;</code> in ein Textfeld und danach Kürzel oder Name. Tippfehler sind erlaubt.</p><table class="sfhl-help-tbl"><tr><td><code>↑ ↓</code></td><td>auswählen</td></tr><tr><td><code>Enter</code> / <code>Tab</code></td><td>einfügen</td></tr><tr><td><code>Umschalt+Enter</code></td><td>ohne Anrede und Signatur einfügen</td></tr><tr><td><code>Alt+1</code> bis <code>Alt+9</code></td><td>direkt einfügen</td></tr><tr><td><code>Esc</code></td><td>schließen</td></tr><tr><td><code>;;en gruss</code></td><td>englische Fassung</td></tr></table><p><b>Platzhalter</b></p><table class="sfhl-help-tbl"><tr><td><code>{anrede} {nachname}</code></td><td>Kontakt. Ohne Kontakt entsteht eine neutrale Anrede mit Hinweis.</td></tr><tr><td><code>{kontakt}</code> <code>{telefon}</code> <code>{mobil}</code></td><td>Kontaktdaten</td></tr><tr><td><code>{case}</code> <code>{betreff}</code></td><td>Case-Nummer und Betreff</td></tr><tr><td><code>{firma}</code> <code>{produkt}</code> <code>{seriennummer}</code></td><td>aus dem Case</td></tr><tr><td><code>{name}</code> <code>{datum}</code> <code>{uhrzeit}</code></td><td>dein Name, heute, jetzt</td></tr><tr><td><code>{eingabe:Termin}</code></td><td>fragt beim Einfügen nach</td></tr><tr><td><code>{auswahl:Weg:Telefon|Teams}</code></td><td>Auswahlliste beim Einfügen</td></tr><tr><td><code>{|}</code></td><td>hier steht danach der Cursor</td></tr></table><p>Bitte prüfe Namen und Text immer, bevor du eine E-Mail sendest.</p></div></div>
           </div>
-
           <div class="sfhl-help-sec">
-            <div class="sfhl-help-hdr">
-              <div class="sfhl-help-dot" style="background:#3b82f6"></div>
-              <span class="sfhl-help-lbl">Auto-Refresh</span>
-              <svg class="sfhl-help-chv" viewBox="0 0 12 12"><polyline points="2,4 6,8 10,4"/></svg>
-            </div>
-            <div class="sfhl-help-bdy"><div class="sfhl-help-inn">
-              <p>Klickt automatisch den SF-Refresh-Button in Case-Listen. Ein Countdown im Button zeigt die Sekunden bis zur n\u00e4chsten Aktualisierung.</p>
-              <ul>
-                <li>Neu eingetroffene Eintr\u00e4ge blinken kurz auf</li>
-                <li>Refresh wird \u00fcbersprungen, wenn aktiv getippt wird (verhindert Datenverlust)</li>
-                <li>Intervall frei einstellbar (min. 5 Sek.)</li>
-              </ul>
-            </div></div>
+            <div class="sfhl-help-hdr"><div class="sfhl-help-dot" style="background:#1d4ed8"></div><span class="sfhl-help-lbl">Auto-Refresh und Alarm</span><svg class="sfhl-help-chv" viewBox="0 0 12 12"><polyline points="2,4 6,8 10,4"/></svg></div>
+            <div class="sfhl-help-bdy"><div class="sfhl-help-inn"><p>Klickt in Case-Listen den Aktualisieren-Knopf von Salesforce. Der Countdown steht unter dem Knopf. Beim Tippen wartet das Tool, neue Treffer blinken kurz.</p><p>Der Alarm braucht eine offene Case-Liste. Öffnest du im selben Browser-Tab einen Case, ruht er und der Punkt wird gelb.</p></div></div>
           </div>
-
           <div class="sfhl-help-sec">
-            <div class="sfhl-help-hdr">
-              <div class="sfhl-help-dot" style="background:#14b8a6"></div>
-              <span class="sfhl-help-lbl">Ger\u00e4te-Doku-Lookup</span>
-              <svg class="sfhl-help-chv" viewBox="0 0 12 12"><polyline points="2,4 6,8 10,4"/></svg>
-            </div>
-            <div class="sfhl-help-bdy"><div class="sfhl-help-inn">
-              <p>Text in Salesforce markieren (z.B. Ordercode oder Seriennummer) \u2192 ein Popup zeigt passende Doku-Links.</p>
-              <p>Im Tab <b>Doku</b> werden die Link-Vorlagen gepflegt: <b>+ Eintrag</b> erstellt eine Vorlage (Code-Pr\u00e4fix, Typ, Bezeichnung, URL mit <code>%s</code> als Platzhalter). Eintr\u00e4ge lassen sich in <b>Ordner</b> gruppieren und per \u25b2\u25bc sortieren.</p>
-              <p>Jeder Eintrag l\u00e4sst sich \u00fcber seinen Schalter einzeln deaktivieren \u2014 er bleibt gespeichert, taucht aber nicht mehr im Popup auf. Der Lookup funktioniert auch im E-Mail-Editor.</p>
-              <p><b>Adress-Shortcuts:</b> Eine Adresse markieren \u2192 \u201e\ud83d\uddfa\ufe0f GMaps\u201c sucht sie in Google Maps, \u201e\ud83d\ude97 Route\u201c plant die Route von deiner eigenen Adresse dorthin (Startadresse unter Einstellungen \u2192 Karten / Route hinterlegen). Beide h\u00e4ngen am \u201eLookup aktiv\u201c-Schalter.</p>
-              <p>Export der Doku-Links: Einstellungen \u2192 Backup \u2192 \u201e\u2193 Doku-Links\u201c. Import \u00fcber \u201e\u2191 Datei importieren\u201c.</p>
-            </div></div>
+            <div class="sfhl-help-hdr"><div class="sfhl-help-dot" style="background:#0f766e"></div><span class="sfhl-help-lbl">Doku und Adressen</span><svg class="sfhl-help-chv" viewBox="0 0 12 12"><polyline points="2,4 6,8 10,4"/></svg></div>
+            <div class="sfhl-help-bdy"><div class="sfhl-help-inn"><p>Markiere einen Ordercode, eine Seriennummer oder einen Gerätetyp, dann erscheint „Doku-Links“. Das klappt nur, wenn im Tab Doku ein passender Link angelegt ist. <code>%s</code> in der Adresse steht für den markierten Text.</p><p>Bei einer markierten Adresse erscheinen „Google Maps“ und „Route“. Erst dein Klick sendet die Adresse an Google.</p></div></div>
           </div>
-
           <div class="sfhl-help-sec">
-            <div class="sfhl-help-hdr">
-              <div class="sfhl-help-dot" style="background:#8b5cf6"></div>
-              <span class="sfhl-help-lbl">Einstellungen &amp; Backup</span>
-              <svg class="sfhl-help-chv" viewBox="0 0 12 12"><polyline points="2,4 6,8 10,4"/></svg>
-            </div>
-            <div class="sfhl-help-bdy"><div class="sfhl-help-inn">
-              <ul>
-                <li><b>Trigger-Prefix</b> \u2014 z.B. <code>;;</code>, <code>::</code>, <code>//</code></li>
-                <li><b>Dein Name</b> \u2014 wird f\u00fcr <code>{name}</code> verwendet</li>
-                <li><b>Snippet-Sprache</b> \u2014 Snippet-Variante DE/EN beim Einf\u00fcgen</li>
-                <li><b>Auto-Wrap</b> \u2014 Anrede/Signatur automatisch ein-/ausschalten</li>
-                <li><b>Button</b> \u2014 Panel-Button schwebend (unten rechts) oder in der SF-Kopfleiste</li>
-                <li><b>Liste</b> \u2014 Farb-Legende und \u201eRegel aus Auswahl\u201c ein-/ausschalten</li>
-                <li><b>Karten / Route</b> \u2014 eigene Adresse als Startpunkt f\u00fcr den \u201eRoute\u201c-Shortcut (nur lokal gespeichert)</li>
-                <li><b>SLA-Alarm</b> \u2014 Tab-Blinken, Ton oder Desktop-Benachrichtigung bei neuen Treffern</li>
-                <li><b>Alles exportieren</b> \u2014 Regeln, Snippets, Doku-Links, Ordner und Einstellungen als JSON-Datei sichern</li>
-                <li><b>Import</b> \u2014 zeigt vor dem Einlesen, was die Datei enth\u00e4lt. <b>Ersetzen</b> \u00fcberschreibt, <b>Hinzuf\u00fcgen</b> erg\u00e4nzt nur Neues (praktisch zum Teilen mit Kollegen). Per Toast-Button r\u00fcckg\u00e4ngig machbar</li>
-              </ul>
-            </div></div>
+            <div class="sfhl-help-hdr"><div class="sfhl-help-dot" style="background:#6d28d9"></div><span class="sfhl-help-lbl">Sichern und mit Kollegen teilen</span><svg class="sfhl-help-chv" viewBox="0 0 12 12"><polyline points="2,4 6,8 10,4"/></svg></div>
+            <div class="sfhl-help-bdy"><div class="sfhl-help-inn"><ul><li><b>Mein Backup:</b> alles, auch Name und Adresse. Nur für dich.</li><li><b>Für Kollegen:</b> Regeln, Snippets und Doku-Links mit Standnummer. Beim Import siehst du vorher, was neu, geändert oder entfernt ist. Eigene und selbst angepasste Einträge bleiben unverändert.</li><li><b>Import:</b> Bereiche einzeln ankreuzen, danach mit „Rückgängig“ zurücknehmen.</li><li><b>Automatische Sicherungen:</b> entstehen vor jedem Import und Zurücksetzen.</li></ul></div></div>
           </div>
-
           <div class="sfhl-help-sec">
-            <div class="sfhl-help-hdr">
-              <div class="sfhl-help-dot" style="background:#6b7280"></div>
-              <span class="sfhl-help-lbl">Tastenk\u00fcrzel</span>
-              <svg class="sfhl-help-chv" viewBox="0 0 12 12"><polyline points="2,4 6,8 10,4"/></svg>
-            </div>
-            <div class="sfhl-help-bdy"><div class="sfhl-help-inn">
-              <table class="sfhl-help-tbl">
-                <tr><th>K\u00fcrzel</th><th>Aktion</th></tr>
-                <tr><td><code>Alt+R</code></td><td>Panel \u00f6ffnen / schlie\u00dfen</td></tr>
-                <tr><td><code>Esc</code></td><td>Panel oder Dropdown schlie\u00dfen</td></tr>
-                <tr><td><code>;;</code></td><td>Snippet-Dropdown \u00f6ffnen (in Textfeldern)</td></tr>
-                <tr><td><code>\u2191 \u2193</code></td><td>Im Dropdown navigieren</td></tr>
-                <tr><td><code>Enter</code> / <code>Tab</code></td><td>Snippet einf\u00fcgen</td></tr>
-              </table>
-            </div></div>
+            <div class="sfhl-help-hdr"><div class="sfhl-help-dot" style="background:#b91c1c"></div><span class="sfhl-help-lbl">Wenn etwas nicht klappt</span><svg class="sfhl-help-chv" viewBox="0 0 12 12"><polyline points="2,4 6,8 10,4"/></svg></div>
+            <div class="sfhl-help-bdy"><div class="sfhl-help-inn"><table class="sfhl-help-tbl"><tr><td>Keine Farben</td><td>Ist „Markierung aktiv“ an? Hat die Regel ein Filterschild einer anderen Ansicht?</td></tr><tr><td>Kein Dropdown</td><td>Steht vor <code>;;</code> ein Leerzeichen, falls du <code>::</code>, <code>//</code> oder <code>!!</code> nutzt? Dann Einstellungen prüfen.</td></tr><tr><td>Platzhalter leer oder falsch</td><td>Einstellungen, Feldzuordnung: Feldnamen aus eurem Case eintragen.</td></tr><tr><td>Alarm bleibt still</td><td>Punkt gelb? Case-Liste in eigenem Tab öffnen. Ton spielt der Browser erst nach dem ersten Klick auf der Seite.</td></tr><tr><td>Sonstiges</td><td>Einstellungen, Diagnose anzeigen und kopieren.</td></tr></table></div></div>
           </div>
-
-          <div class="sfhl-help-sec">
-            <div class="sfhl-help-hdr">
-              <div class="sfhl-help-dot" style="background:#ef4444"></div>
-              <span class="sfhl-help-lbl">Probleme &amp; Tipps</span>
-              <svg class="sfhl-help-chv" viewBox="0 0 12 12"><polyline points="2,4 6,8 10,4"/></svg>
-            </div>
-            <div class="sfhl-help-bdy"><div class="sfhl-help-inn">
-              <table class="sfhl-help-tbl">
-                <tr><th>Problem</th><th>L\u00f6sung</th></tr>
-                <tr><td>Markierung fehlt</td><td>Seite neu laden (F5), Regeln pr\u00fcfen</td></tr>
-                <tr><td>Snippet-Dropdown erscheint nicht</td><td>Prefix in Einstellungen pr\u00fcfen (Standard: <code>;;</code>)</td></tr>
-                <tr><td>Anrede / Name leer</td><td>Feld muss im SF-Layout sichtbar sein, Seite neu laden</td></tr>
-                <tr><td>Auto-Refresh stoppt</td><td>F12 \u00f6ffnen, auf <code>[SFHL]</code>-Meldungen achten</td></tr>
-                <tr><td>Regeln verschwunden</td><td>localStorage gel\u00f6scht? \u2192 Export-Datei einspielen</td></tr>
-              </table>
-              <p><b>Debug:</b> Alle Skript-Meldungen erscheinen in der Browser-Konsole (F12) mit dem Prefix <code>[SFHL]</code>.</p>
-            </div></div>
-          </div>
-
         </div>
       </div>
     </div>
@@ -1874,7 +1919,7 @@
 
   const triggerBtn = document.createElement('div');
   triggerBtn.className = 'sfhl-trigger'; triggerBtn.setAttribute('role','button');
-  triggerBtn.innerHTML = '<span class="sfhl-dot"></span><span>SF Tools</span><span class="sfhl-count" style="font-size:10px;font-weight:600;color:#9ca3af;padding-left:5px;border-left:1px solid #f3f4f6;margin-left:2px"></span>';
+  triggerBtn.innerHTML = '<span class="sfhl-dot"></span><span>SF Tools</span><span class="sfhl-count"></span>';
   document.documentElement.appendChild(triggerBtn);
 
   const fileInput = document.createElement('input'); fileInput.type='file'; fileInput.accept='.txt,.json'; fileInput.style.display='none';
@@ -1909,7 +1954,6 @@
   const matchBadge  = $('.sfhl-match-badge .num');
   const rfInput     = $('.sfhl-rf-secs');
   const rfCb        = $('.sfhl-rf-enabled');
-  const statusPill  = $('.sfhl-sp');
   const snipEditor  = $('.sfhl-snip-editor');
   const setPrefix   = $('.sfhl-set-prefix');
   const setUname    = $('.sfhl-set-uname');
@@ -1924,19 +1968,22 @@
   const selRuleCb   = $('.sfhl-selrule-enabled');
   const btnPosSel   = $('.sfhl-set-btnpos');
   const setHomeAddr = $('.sfhl-set-homeaddr');
-  rfInput.value = String(loadRefreshSecs());
-  rfCb.checked = loadRefreshOn();
-  setPrefix.value = loadPrefix();
-  setUname.value = loadUname();
-  setLang.value = loadDefaultLang();
-  wrapCb.checked = loadWrapOn();
-  slaBlinkCb.checked = loadSla('blink');
-  slaSoundCb.checked = loadSla('sound');
-  slaNotifyCb.checked = loadSla('notify');
-  legendCb.checked = loadLegendOn();
-  selRuleCb.checked = loadSelRuleOn();
-  btnPosSel.value = loadBtnPos();
-  setHomeAddr.value = loadHomeAddr();
+  const wrapScopeSel = $('.sfhl-wrap-scope');
+  const missingEl   = $('.sfhl-set-missing');
+  const FLAG_CBS    = [[$('.sfhl-tag-enabled'), 'row_tag'], [$('.sfhl-dupes-enabled'), 'dupes']];
+  // Alle Einstellungen aus dem Speicher in die Oberfläche übernehmen
+  function syncSettingsUi() {
+    rfInput.value = String(loadRefreshSecs()); rfCb.checked = loadRefreshOn();
+    setPrefix.value = loadPrefix(); setUname.value = loadUname(); setLang.value = loadLangSetting();
+    wrapCb.checked = loadWrapOn(); wrapScopeSel.value = loadWrapScope();
+    slaBlinkCb.checked = loadSla('blink'); slaSoundCb.checked = loadSla('sound'); slaNotifyCb.checked = loadSla('notify');
+    legendCb.checked = loadLegendOn(); selRuleCb.checked = loadSelRuleOn(); btnPosSel.value = loadBtnPos(); setHomeAddr.value = loadHomeAddr();
+    for (const [cb, key] of FLAG_CBS) cb.checked = loadFlag(key);
+    missingEl.value = missingItems().map(x => x.join(' | ')).join('\n');
+    const map = loadFieldMap(); panel.querySelectorAll('[data-map]').forEach(el => { el.value = map[el.dataset.map] || ''; });
+    for (const [sel, on] of [['rules', loadRulesOn()], ['snip', loadSnipOn()], ['doku', loadDokuOn()]]) { const cb = $('.sfhl-' + sel + '-enabled'); cb.checked = on; cb.closest('.sfhl-feat-bar').classList.toggle('off', !on); }
+    if (_ready) { updateRfPresets(); ruleFlat = loadFlag('rules_flat'); showRuleView(); }
+  }
 
   // Wrap-Dropdowns befüllen — FIX v4.6.4: wird jetzt bei jedem renderSnippets()
   // aufgerufen (vorher nur bei Init/Prefix-Wechsel → neue/umbenannte Snippets fehlten
@@ -1957,10 +2004,9 @@
     panel.querySelectorAll('.sfhl-tab-content').forEach(c => c.classList.toggle('active', c.dataset.tab === tabName));
     $('.sfhl-help-btn').classList.toggle('active', tabName === 'help');
     $('.sfhl-settings-btn').classList.toggle('active', tabName === 'settings');
-    snipEditor.classList.remove('vis');
-    panel.querySelectorAll('.sfhl-add-bar').forEach(b => b.style.display = 'flex');
-    addForm.classList.remove('vis');
-    panel.querySelector('.sfhl-doku-form').style.display = 'none';
+    // Offene Formulare bleiben stehen, damit beim Tab-Wechsel kein Entwurf verloren geht.
+    panel.querySelectorAll('[data-tab]').forEach(t => { if (t.classList.contains('sfhl-tab')) t.setAttribute('aria-selected', String(t.dataset.tab === tabName)); });
+    if (tabName === 'rules') renderRules();
   }
   panel.querySelectorAll('.sfhl-tab').forEach(tab => { tab.onclick = () => switchTab(tab.dataset.tab); });
   $('.sfhl-settings-btn').onclick = () => {
@@ -1978,6 +2024,7 @@
     if (pill) { pill.textContent = on ? loadRefreshSecs()+'s' : 'Aus'; pill.className = 'sfhl-sp ' + (on ? 'sfhl-sp-on' : 'sfhl-sp-off'); }
     const dot = triggerBtn.querySelector('.sfhl-dot');
     if (dot) dot.className = 'sfhl-dot' + (on ? '' : ' off');
+    updateHeaderDot();
   }
 
   function updateBadges() {
@@ -1988,8 +2035,16 @@
 
   // ===== Panel open/close =====
   let activeSwatch = null;
-  function openPanel() { panel.classList.add('open'); backdrop.classList.add('vis'); applyPanelMinW(); }
-  function closePanel() { panel.classList.remove('open'); backdrop.classList.remove('vis'); closePalette(); }
+  function openPanel() {
+    panel.classList.add('open'); backdrop.classList.add('vis'); applyPanelMinW();
+    renderRules(); renderCaseCard();
+    if (FRESH_INSTALL && !loadFlag('setup_done')) showSetup();
+  }
+  function closePanel() {
+    if (!panel.classList.contains('open')) return;
+    panel.classList.remove('open'); backdrop.classList.remove('vis'); closePalette(); phPicker.classList.remove('vis');
+    if (panel.contains(document.activeElement)) document.activeElement.blur();
+  }
   function closePalette() { paletteEl.classList.remove('vis'); activeSwatch = null; }
 
   updatePill();
@@ -2004,24 +2059,65 @@
     if (dropdown.contains(e.target)) return; // Dropdown nicht stören
     if (paletteEl.contains(e.target)) return;
     if (phPicker.contains(e.target)) return;
+    if (e.target.closest?.('.sfhl-modal-ov,.sfhl-toast,.sfhl-hdr-item')) return; // eigene Dialoge gehören zum Panel
     closePanel();
   });
+  const isAltR = e => e.altKey && !e.ctrlKey && (String(e.key).toLowerCase() === 'r' || e.code === 'KeyR'); // e.code: macOS liefert '®'
   document.addEventListener('keydown', e => {
-    if (e.key === 'Escape') { closePanel(); closeDropdown(); }
-    // QF3: !e.ctrlKey — sonst feuert AltGr+R (= Ctrl+Alt+R auf DE-Tastaturen) das Panel
-    // FIX v4.6.4: zusätzlich e.code prüfen — auf macOS liefert Alt+R '®' als e.key
-    if (e.altKey && !e.ctrlKey && (e.key.toLowerCase() === 'r' || e.code === 'KeyR')) { e.preventDefault(); panel.classList.contains('open') ? closePanel() : openPanel(); }
+    if (e.key === 'Escape') closePanel();
+    if (isAltR(e)) { e.preventDefault(); panel.classList.contains('open') ? closePanel() : openPanel(); }
   });
-  // FIX v4.6.5: SF-Globalkürzel (Omni-Channel 'o', Edit 'e', usw.) dürfen nicht feuern,
-  // wenn der Fokus im Panel liegt. Capture-Phase auf *window* — window ist die erste
-  // Station im Capture-Pfad, also vor allen document-Level-Listenern von Salesforce,
-  // unabhängig davon wann diese registriert wurden.
+  // Tasten in Panel und Dialogen: erst selbst auswerten, dann vor Salesforce verbergen (dessen
+  // Kürzel wie 'e' oder 'o' würden sonst beim Tippen auslösen). window+Capture kommt als Erstes dran.
+  const ENTER_ACTIONS = [
+    ['.sfhl-new-term', () => $('.sfhl-add-save').click()],
+    ['.sfhl-rf-secs,.sfhl-rule-prio-inp,.sfhl-r-term,.sfhl-set-uname,.sfhl-set-homeaddr', el => el.blur()],
+    ['.sfhl-doku-form input', () => $('.sfhl-doku-f-save').click()],
+    ['.sfhl-ed-trigger,.sfhl-ed-label,.sfhl-ed-category', () => $('.sfhl-ed-save').click()],
+  ];
+  function onToolKeydown(e) {
+    const t = e.target, ov = t.closest('.sfhl-modal-ov');
+    if (ov) {
+      if (e.key === 'Escape') { e.preventDefault(); ov._close(null); }
+      else if (e.key === 'Enter' && !e.isComposing && t.matches('input,select')) { e.preventDefault(); ov._enter(); }
+      else if (e.key === 'Tab') { // Fokus im Dialog halten
+        const f = [...ov.querySelectorAll('input,select,textarea,button')].filter(x => !x.disabled), a = document.activeElement;
+        if (e.shiftKey && a === f[0]) { e.preventDefault(); f[f.length - 1].focus(); }
+        else if (!e.shiftKey && a === f[f.length - 1]) { e.preventDefault(); f[0].focus(); }
+      }
+      return;
+    }
+    if (isAltR(e)) { e.preventDefault(); closePanel(); return; }
+    if (e.key === 'Escape') {
+      e.preventDefault();
+      if (paletteEl.classList.contains('vis')) { const sw = activeSwatch; closePalette(); if (sw && sw.isConnected) sw.focus(); }
+      else if (phPicker.classList.contains('vis')) phPicker.classList.remove('vis');
+      else closePanel();
+      return;
+    }
+    if (e.key === 'Enter' && !e.isComposing) for (const [sel, fn] of ENTER_ACTIONS) if (t.matches(sel)) { e.preventDefault(); fn(t); return; }
+    if ((e.key === 'Enter' || e.key === ' ') && t.matches('[role="button"],[role="tab"]') && t.tagName !== 'BUTTON') { e.preventDefault(); t.click(); }
+  }
+  const TOOL_UI = '.sfhl-panel,.sfhl-modal-ov,.sfhl-toast,.sfhl-palette,.sfhl-ph-picker';
   window.addEventListener('keydown', e => {
-    if (!panel.contains(e.target)) return;
-    if (e.key === 'Escape') { closePanel(); closeDropdown(); }
-    if (e.altKey && !e.ctrlKey && (e.key.toLowerCase() === 'r' || e.code === 'KeyR')) { e.preventDefault(); closePanel(); }
+    if (!e.target?.closest?.(TOOL_UI)) return;
+    onToolKeydown(e);
     e.stopImmediatePropagation();
   }, true);
+  // Klickbare Elemente per Tabulator erreichbar machen und für Vorleseprogramme benennen
+  const CLICKABLE = '[role="button"],.sfhl-ra,.sfhl-mv,.sfhl-fav,.sfhl-snip-copy,.sfhl-sw,.sfhl-rf-preset,.sfhl-doku-entry-edit,.sfhl-doku-entry-del,.sfhl-lang-tab,.sfhl-cat-hdr,.sfhl-folder-hdr,.sfhl-snip-label,.sfhl-help-hdr,.sfhl-cat-del,.sfhl-folder-del,.sfhl-search-clear,.sfhl-preset,.sfhl-ph-item,.sfhl-tab,.sfhl-palette-custom,.sfhl-spell-lang';
+  function a11y(root) {
+    for (const el of root.querySelectorAll(CLICKABLE)) {
+      if (el.tagName === 'BUTTON') continue;
+      if (!el.hasAttribute('tabindex')) el.tabIndex = 0;
+      if (!el.hasAttribute('role')) el.setAttribute('role', 'button');
+      if (el.title && !el.hasAttribute('aria-label') && !el.textContent.trim()) el.setAttribute('aria-label', el.title);
+    }
+    for (const el of root.querySelectorAll('input:not([aria-label]),select:not([aria-label])')) {
+      const l = el.placeholder || el.title || el.closest('.sfhl-set-row2,.rfr,.sfhl-field,.sfhl-feat-bar')?.querySelector('label:not(.sfhl-tgl),.sfhl-feat-bar-label')?.textContent;
+      if (l) el.setAttribute('aria-label', l.trim());
+    }
+  }
 
   // Resize — Mindestbreite dynamisch: alle Tabs müssen sichtbar bleiben
   const tabsRowEl = panel.querySelector('.sfhl-tabs');
@@ -2052,17 +2148,8 @@
   $('.sfhl-act-export-rules').onclick  = () => doExport('rules');
   $('.sfhl-act-export-snips').onclick  = () => doExport('snips');
   $('.sfhl-act-import').onclick = () => { fileInput.value = ''; fileInput.click(); };
-  // v4.6.6: Doku-Export jetzt in den Einstellungen (Backup-Sektion); Import läuft
-  // über den zentralen "Datei importieren" — der versteht das {dokuLinks:[...]}-Format.
-  $('.sfhl-act-export-doku').onclick = () => {
-    try {
-      const dt=new Date(), pad=n=>String(n).padStart(2,'0'), ds=`${dt.getFullYear()}-${pad(dt.getMonth()+1)}-${pad(dt.getDate())}`;
-      const blob = new Blob([JSON.stringify({ dokuLinks: loadDokuLinks(), dokuCatOrder: loadDokuCatOrder() }, null, 2)], { type:'application/json' });
-      const a=document.createElement('a'); a.href=URL.createObjectURL(blob); a.download=`sfhl_doku_links_${ds}.txt`;
-      document.body.appendChild(a); a.click(); URL.revokeObjectURL(a.href); a.remove();
-      toast('Doku-Links exportiert','success');
-    } catch { toast('Export fehlgeschlagen','error'); }
-  };
+  $('.sfhl-act-export-doku').onclick = () => doExport('doku');
+  $('.sfhl-act-export-team').onclick = () => exportTeam();
   // ===== Doku Tab =====
   const DOKU_TYPES = ['root','serial','auftrag','order','free'];
   const DOKU_TYPE_LABELS = { root:'Produkt-Root', order:'Ordercode', serial:'Seriennummer', auftrag:'Auftrag', free:'Suche' };
@@ -2081,10 +2168,14 @@
     const el = document.createElement('div');
     el.className = 'sfhl-doku-entry' + (lnk.enabled ? '' : ' disabled'); el.dataset.dokuId = lnk.id;
     const eyeSvg = lnk.enabled ? '<svg viewBox="0 0 24 24" width="11" height="11" fill="currentColor" stroke="none"><ellipse cx="12" cy="12" rx="3.5" ry="3.5"/><path d="M1 12C3 7 7 4 12 4s9 3 11 8c-2 5-6 8-11 8S3 17 1 12z" fill="none" stroke="currentColor" stroke-width="2"/></svg>' : '<svg viewBox="0 0 24 24" width="11" height="11" fill="none" stroke="currentColor" stroke-width="2"><line x1="2" y1="2" x2="22" y2="22"/><path d="M6.7 6.7A10 10 0 0 0 1 12c2 5 6 8 11 8 2.3 0 4.4-.7 6.1-1.9M9.9 4.2A10 10 0 0 1 12 4c5 0 9 3 11 8a10 10 0 0 1-2.1 3.3"/></svg>';
-    el.innerHTML = `<div class="sfhl-doku-entry-top"><span class="sfhl-doku-entry-key">${escH(lnk.key)}</span><span class="sfhl-doku-entry-type">${escH(DOKU_TYPE_LABELS[lnk.type]||lnk.type)}</span><span class="sfhl-doku-entry-label">${escH(lnk.label)}</span><div class="sfhl-doku-entry-acts"><span class="sfhl-ra ${lnk.enabled?'toggle-on':'toggle-off'} sfhl-doku-toggle" title="${lnk.enabled?'Deaktivieren':'Aktivieren'}">${eyeSvg}${lnk.enabled?'An':'Aus'}</span><span class="sfhl-doku-entry-edit" title="Bearbeiten"><svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2"><path d="M11 4H4a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2v-7"/><path d="M18.5 2.5a2.121 2.121 0 0 1 3 3L12 15l-4 1 1-4 9.5-9.5z"/></svg></span><span class="sfhl-doku-entry-del" title="Löschen"><svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2"><polyline points="3 6 5 6 21 6"/><path d="M19 6l-1 14H6L5 6"/><path d="M10 11v6M14 11v6"/><path d="M9 6V4h6v2"/></svg></span></div></div><div class="sfhl-doku-entry-url">${escH(lnk.url)}</div>`;
+    el.innerHTML = `<div class="sfhl-doku-entry-top"><span class="sfhl-doku-entry-key">${escH(lnk.key)}</span><span class="sfhl-doku-entry-type">${escH(DOKU_TYPE_LABELS[lnk.type]||lnk.type)}</span><span class="sfhl-doku-entry-label">${escH(lnk.label)}</span><div class="sfhl-doku-entry-acts"><span class="sfhl-ra ${lnk.enabled?'toggle-on':'toggle-off'} sfhl-doku-toggle" title="${lnk.enabled?'Deaktivieren':'Aktivieren'}">${eyeSvg}</span><span class="sfhl-doku-entry-edit" title="Bearbeiten"><svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2"><path d="M11 4H4a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2v-7"/><path d="M18.5 2.5a2.121 2.121 0 0 1 3 3L12 15l-4 1 1-4 9.5-9.5z"/></svg></span><span class="sfhl-doku-entry-del" title="Löschen"><svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2"><polyline points="3 6 5 6 21 6"/><path d="M19 6l-1 14H6L5 6"/><path d="M10 11v6M14 11v6"/><path d="M9 6V4h6v2"/></svg></span></div></div><div class="sfhl-doku-entry-url">${escH(lnk.url)}</div>`;
     el.querySelector('.sfhl-doku-toggle').onclick = () => { const arr = loadDokuLinks(); const x = arr.find(x => x.id === lnk.id); if(x){ x.enabled = !x.enabled; saveDokuLinks(arr); renderDokuLinks(); } };
     el.querySelector('.sfhl-doku-entry-edit').onclick = () => openDokuForm(lnk);
-    el.querySelector('.sfhl-doku-entry-del').onclick = () => { saveDokuLinks(loadDokuLinks().filter(x => x.id !== lnk.id)); renderDokuLinks(); };
+    el.querySelector('.sfhl-doku-entry-del').onclick = () => { 
+      const arr = loadDokuLinks(), i = arr.findIndex(x => x.id === lnk.id); if (i < 0) return;
+      const [gone] = arr.splice(i, 1); saveDokuLinks(arr); renderDokuLinks();
+      toast('Doku-Link gelöscht', 'info', 6000, { label: 'Rückgängig', fn: () => { const a = loadDokuLinks(); a.splice(Math.min(i, a.length), 0, gone); saveDokuLinks(a); renderDokuLinks(); } });
+    };
     return el;
   }
   function _updateDokuCatDatalist() {
@@ -2103,7 +2194,7 @@
     if (!links.length) {
       const dokuCatOrder = loadDokuCatOrder();
       if (dokuCatOrder.length === 0) {
-        dokuLinkList.innerHTML = '<div class="sfhl-doku-empty">Keine Einträge. Klicke "+ Eintrag" um einen hinzuzufügen.</div>';
+        dokuLinkList.innerHTML = '<div class="sfhl-doku-empty">Keine Einträge. Mit „Neuer Eintrag“ einen Link anlegen oder in den Einstellungen eine Datei importieren.</div>';
         return;
       }
     }
@@ -2143,6 +2234,7 @@
       }
     }
     dokuLinkList.appendChild(frag);
+    a11y(dokuLinkList);
   }
 
   function openDokuForm(lnk) {
@@ -2166,14 +2258,9 @@
 
   dokuEnabledCb.checked = loadDokuOn();
   dokuEnabledCb.onchange = () => {
-    if (!dokuEnabledCb.checked) {
-      dokuEnabledCb.checked = true;
-      showConfirm('Der Doku-Lookup wird beim Markieren von Text nicht mehr angezeigt.<br>Deine Einträge bleiben gespeichert.', () => {
-        saveDokuOn(false); dokuEnabledCb.checked = false;
-        dokuTab.querySelector('.sfhl-doku-tab-bar').classList.add('off');
-        toast('Doku-Lookup aus', 'info');
-      });
-    } else { saveDokuOn(true); dokuTab.querySelector('.sfhl-doku-tab-bar').classList.remove('off'); toast('Doku-Lookup an', 'info'); }
+    saveDokuOn(dokuEnabledCb.checked);
+    dokuTab.querySelector('.sfhl-doku-tab-bar').classList.toggle('off', !dokuEnabledCb.checked);
+    toast(dokuEnabledCb.checked ? 'Doku-Lookup an' : 'Doku-Lookup aus. Deine Einträge bleiben gespeichert.', 'info');
   };
   dokuTab.querySelector('.sfhl-doku-tab-bar').classList.toggle('off', !loadDokuOn());
   // Doku-Suche
@@ -2196,10 +2283,10 @@
     const wasEdit = !!_dokuEditId;
     if (_dokuEditId) {
       const idx = arr.findIndex(x => x.id === _dokuEditId);
-      if (idx >= 0) arr[idx] = { id: _dokuEditId, key, label, type, url, category };
-      else arr.push({ id: uid(), key, label, type, url, category });
+      if (idx >= 0) arr[idx] = { ...arr[idx], key, label, type, url, category }; // Ein/Aus-Zustand bleibt
+      else arr.push({ id: uid(), key, label, type, url, category, enabled: true });
     } else {
-      arr.push({ id: uid(), key, label, type, url, category });
+      arr.push({ id: uid(), key, label, type, url, category, enabled: true });
     }
     // Neuer Ordner? In die Reihenfolge-Liste aufnehmen
     if (category) { const o = loadDokuCatOrder(); if (!o.includes(category)) { o.push(category); saveDokuCatOrder(o); } }
@@ -2207,8 +2294,8 @@
     toast(wasEdit ? 'Eintrag aktualisiert' : 'Eintrag hinzugefügt', 'success');
   };
   // v4.6.6: Doku-Ordner erstellen (wie bei Markierung)
-  dokuTab.querySelector('.sfhl-doku-folder-add-btn').onclick = () => {
-    const name = (prompt('Name des neuen Ordners:') || '').trim().slice(0, 60);
+  dokuTab.querySelector('.sfhl-doku-folder-add-btn').onclick = async () => {
+    const name = (await askText('Neuer Ordner', 'Name')).slice(0, 60);
     if (!name) return;
     const o = loadDokuCatOrder();
     if (o.includes(name)) { toast('Ordner existiert bereits', 'error'); return; }
@@ -2235,16 +2322,16 @@
   });
   renderDokuLinks();
 
-  $('.sfhl-act-reset').onclick  = () => doReset();
-  $('.sfhl-act-reset-rules').onclick = () => {
-    if (!confirm('Markierungsregeln auf Standard zur\u00fccksetzen?')) return;
-    RULES = RULE_DEFAULTS.map(e=>({...e,id:uid(),folder:null})); saveRules(); renderRules(); rescanSoon(true);
-    updateBadges(); toast('Markierungen zur\u00fcckgesetzt','info');
+  $('.sfhl-act-reset').onclick = async () => {
+    if (await askConfirm('Alles zurücksetzen', 'Regeln, Snippets, Doku-Links, Ordner, Name, Adresse und alle Einstellungen werden auf den Auslieferungszustand gesetzt. Vorher wird automatisch eine Sicherung angelegt.', 'Zurücksetzen', true)) {
+      undoable('reset-all', 'Alles zurückgesetzt', () => { for (const k of toolKeys()) localStorage.removeItem(k); saveFlag('setup_done', true); });
+    }
   };
-  $('.sfhl-act-reset-snips').onclick = () => {
-    if (!confirm('Snippets auf Standard zur\u00fccksetzen?')) return;
-    SNIPPETS = SNIP_DEFAULTS.map(e=>({...e,id:uid(),favorite:!!e.favorite})); saveSnippets(); renderSnippets();
-    updateBadges(); toast('Snippets zur\u00fcckgesetzt','info');
+  $('.sfhl-act-reset-rules').onclick = async () => {
+    if (await askConfirm('Markierungen zurücksetzen', 'Alle Regeln und Regel-Ordner werden durch die Standardregeln ersetzt.', 'Zurücksetzen', true)) undoable('reset-rules', 'Markierungen zurückgesetzt', () => { localStorage.removeItem(LS_CFG); localStorage.removeItem(LS_CFG_OLD); localStorage.removeItem(LS_FOLDERS); });
+  };
+  $('.sfhl-act-reset-snips').onclick = async () => {
+    if (await askConfirm('Snippets zurücksetzen', 'Alle Snippets werden durch die Standard-Snippets ersetzt.', 'Zurücksetzen', true)) undoable('reset-snips', 'Snippets zurückgesetzt', () => { localStorage.removeItem(LS_SNIP); localStorage.removeItem('sfhl_cat_order_v1'); });
   };
 
   // Palette logic
@@ -2259,6 +2346,7 @@
     const cur = (sw.dataset.color || '').toLowerCase();
     paletteEl.querySelectorAll('.sfhl-preset').forEach(p => p.classList.toggle('active', p.dataset.color.toLowerCase() === cur));
     paletteEl.classList.add('vis');
+    (paletteEl.querySelector('.active') || paletteEl.querySelector('.sfhl-preset')).focus({ preventScroll: true });
   }
   paletteEl.addEventListener('click', e => {
     const preset = e.target.closest('.sfhl-preset');
@@ -2267,8 +2355,8 @@
     if (custom && activeSwatch) { e.stopPropagation(); const inp = activeSwatch.querySelector('input[type="color"]'); if (inp) { closePalette(); inp.click(); } }
   });
   panel.addEventListener('click', e => {
-    const fill = e.target.closest('.sfhl-sw-fill');
-    if (fill) { e.stopPropagation(); showPalette(fill.closest('.sfhl-sw')); return; }
+    const sw = !e.target.matches('input') && e.target.closest('.sfhl-sw');
+    if (sw) { e.stopPropagation(); showPalette(sw); return; }
     if (!e.target.closest('.sfhl-palette')) closePalette();
     const hdr = e.target.closest('.sfhl-help-hdr');
     if (hdr) { const sec = hdr.closest('.sfhl-help-sec'); if (sec) sec.classList.toggle('sfhl-open'); }
@@ -2281,11 +2369,11 @@
     const fill = sw.querySelector('.sfhl-sw-fill'), inp = sw.querySelector('input[type="color"]');
     if (fill) fill.style.background = color; if (inp) inp.value = color; sw.dataset.color = color;
     const row = sw.closest('.sfhl-row');
-    if (row) { const item = RULES.find(x => x.id === row.dataset.ruleId); if (item) { item.color = color; row.style.borderLeftColor = color; saveRules(); highlightRows(true); } }
+    if (row) { const item = RULES.find(x => x.id === row.dataset.ruleId); if (item) { item.color = color; row.style.borderLeftColor = color; saveRules(); highlightRows(); } }
   }
 
   // ===== Rules Tab: Add/Search/Render/Drag =====
-  let ruleSearch = '', dragSrcId = null, dragSrcFolder = null, collapsedFolders = new Set(), collapsedSnipCats = new Set();
+  let ruleSearch = '', dragSrcId = null, collapsedFolders = new Set(), collapsedSnipCats = new Set();
   searchInput.addEventListener('input', () => { ruleSearch = searchInput.value.toLowerCase().trim(); renderRules(); searchInput.nextElementSibling?.classList.toggle('vis', searchInput.value.length > 0); });
   searchInput.nextElementSibling?.addEventListener('click', () => { searchInput.value = ''; searchInput.dispatchEvent(new Event('input')); searchInput.focus(); });
   $('.sfhl-add-toggle').onclick = () => { addForm.classList.add('vis'); $('.sfhl-add-bar').style.display = 'none'; setTimeout(() => addTermEl.focus(), 50); };
@@ -2295,22 +2383,20 @@
   $('.sfhl-add-save').onclick = () => {
     const term = (addTermEl.value||'').trim(); if (!term) { addTermEl.focus(); return; }
     RULES.unshift({ id:uid(), term, color:addSw?.dataset.color||addColorEl.value||'#ffffcc', enabled:true, alarm:false });
-    saveRules(); renderRules(); rescanSoon(true); addTermEl.value = '';
+    saveRules(); renderRules(); rescanSoon(); addTermEl.value = '';
     if (addSw) { addSw.dataset.color='#e6ffe6'; const f=addSw.querySelector('.sfhl-sw-fill'); if(f) f.style.background='#e6ffe6'; } if(addColorEl) addColorEl.value='#e6ffe6';
     addForm.classList.remove('vis'); panel.querySelector('[data-tab="rules"] .sfhl-add-bar').style.display='flex';
     // QF2: bei stillem Regex-Fehler warnen statt Erfolg zu melden (Einzeltoast-Policy)
-    if (invalidRegexIn(term).length) toast('Ung\u00fcltige Regex \u2014 Regel wird als einfache Textsuche behandelt','error',4500);
+    if (invalidRegexIn(term).length) toast('Der Ausdruck zwischen den / / ist fehlerhaft. Die Regel sucht jetzt nach dem reinen Text.','warn',4500);
     else toast('Regel hinzugef\u00fcgt','success');
   };
-  addTermEl.addEventListener('keydown', e => { if (e.key === 'Enter') { e.preventDefault(); $('.sfhl-add-save').click(); } });
   // Refresh tab
   function applyRfInterval(val) { const v=parseInt(val,10); const s=saveRefreshSecs(Number.isFinite(v)?v:60); rfInput.value=String(s); restartRefresh(); updatePill(); updateRfPresets(); }
   rfInput.addEventListener('blur', () => applyRfInterval(rfInput.value));
-  rfInput.addEventListener('keydown', e => { if(e.key==='Enter'){ e.preventDefault(); applyRfInterval(rfInput.value); rfInput.blur(); } });
   function updateRfPresets() { const cur=loadRefreshSecs(); panel.querySelectorAll('.sfhl-rf-preset').forEach(p=>p.classList.toggle('active', Number(p.dataset.secs)===cur)); }
   panel.querySelectorAll('.sfhl-rf-preset').forEach(p => p.addEventListener('click', () => applyRfInterval(p.dataset.secs)));
   updateRfPresets();
-  rfCb.onchange = () => { saveRefreshOn(rfCb.checked); if(rfCb.checked) restartRefresh(); else stopRefresh(); updatePill(); toast(rfCb.checked?'Auto-Refresh an':'Auto-Refresh aus','info'); };
+  rfCb.onchange = () => { saveRefreshOn(rfCb.checked); restartRefresh(); updatePill(); toast(rfCb.checked?'Auto-Refresh an':'Auto-Refresh aus','info'); };
 
   // Markierung-Toggle
   const rulesFeatBar = panel.querySelector('.sfhl-rules-feat-bar');
@@ -2318,14 +2404,14 @@
   rulesEnabledCb.checked = loadRulesOn();
   rulesFeatBar.classList.toggle('off', !loadRulesOn());
   rulesEnabledCb.onchange = () => {
-    if (!rulesEnabledCb.checked) {
-      rulesEnabledCb.checked = true;
-      showConfirm('Die Zeilen-Markierung wird ausgeblendet.<br>Deine Regeln bleiben gespeichert.', () => {
-        saveRulesOn(false); rulesEnabledCb.checked = false; rulesFeatBar.classList.add('off');
-        highlightRows(true); toast('Markierung aus', 'info');
-      });
-    } else { saveRulesOn(true); rulesFeatBar.classList.remove('off'); highlightRows(true); toast('Markierung an', 'info'); }
+    saveRulesOn(rulesEnabledCb.checked); rulesFeatBar.classList.toggle('off', !rulesEnabledCb.checked); highlightRows();
+    toast(rulesEnabledCb.checked ? 'Markierung an' : 'Markierung aus. Deine Regeln bleiben gespeichert.', 'info');
   };
+  const ruleViewBtn = $('.sfhl-rule-view');
+  let ruleFlat = loadFlag('rules_flat');
+  const showRuleView = () => { ruleViewBtn.textContent = ruleFlat ? 'Ansicht: Priorität' : 'Ansicht: Ordner'; };
+  ruleViewBtn.onclick = () => { ruleFlat = !ruleFlat; saveFlag('rules_flat', ruleFlat); showRuleView(); renderRules(); };
+  showRuleView();
 
   // Snippets-Toggle
   const snipFeatBar = panel.querySelector('.sfhl-snip-feat-bar');
@@ -2333,243 +2419,277 @@
   snipEnabledCb.checked = loadSnipOn();
   snipFeatBar.classList.toggle('off', !loadSnipOn());
   snipEnabledCb.onchange = () => {
-    if (!snipEnabledCb.checked) {
-      snipEnabledCb.checked = true;
-      showConfirm('Das Snippet-Dropdown wird nicht mehr ausgelöst.<br>Deine Snippets bleiben gespeichert.', () => {
-        saveSnipOn(false); snipEnabledCb.checked = false; snipFeatBar.classList.add('off');
-        toast('Snippets aus', 'info');
-      });
-    } else { saveSnipOn(true); snipFeatBar.classList.remove('off'); toast('Snippets an', 'info'); }
+    saveSnipOn(snipEnabledCb.checked); snipFeatBar.classList.toggle('off', !snipEnabledCb.checked);
+    toast(snipEnabledCb.checked ? 'Snippets an' : 'Snippets aus. Deine Texte bleiben gespeichert.', 'info');
   };
 
-  function doExport(mode='all') {
-    try {
-      const dt=new Date(), pad=n=>String(n).padStart(2,'0'), ds=`${dt.getFullYear()}-${pad(dt.getMonth()+1)}-${pad(dt.getDate())}`;
-      let d, name;
-      if (mode==='rules')      { d = { rules: RULES, folders: FOLDERS }; name = `sfhl_markierungen_${ds}.txt`; }
-      else if (mode==='snips') { d = { snippets: SNIPPETS, catOrder: loadCatOrder(), prefix: loadPrefix(), username: loadUname() }; name = `sfhl_snippets_${ds}.txt`; }
-      else {
-        // v4.6.5: "Alles exportieren" ist jetzt ein echter Voll-Export — auch Doku-Links,
-        // Ordner-Reihenfolgen und Einstellungen (vorher nur Regeln + Snippets).
-        d = {
-          rules: RULES, snippets: SNIPPETS, folders: FOLDERS,
-          prefix: loadPrefix(), username: loadUname(),
-          dokuLinks: loadDokuLinks(), catOrder: loadCatOrder(), dokuCatOrder: loadDokuCatOrder(),
-          settings: {
-            defaultLang: loadDefaultLang(), wrapOn: loadWrapOn(), wrapAnrede: loadWrapAnrede(), wrapSignatur: loadWrapSignatur(),
-            refreshSecs: loadRefreshSecs(), refreshOn: loadRefreshOn(),
-            slaBlink: loadSla('blink'), slaSound: loadSla('sound'), slaNotify: loadSla('notify'),
-            legend: loadLegendOn(), selRule: loadSelRuleOn(), btnPos: loadBtnPos(), dokuOn: loadDokuOn(), homeAddr: loadHomeAddr()
-          }
-        };
-        name = `sfhl_export_${ds}.txt`;
-      }
-      const blob = new Blob([JSON.stringify(d,null,2)],{type:'application/json'}); const a=document.createElement('a');
-      a.href=URL.createObjectURL(blob); a.download=name;
-      document.body.appendChild(a); a.click(); URL.revokeObjectURL(a.href); a.remove();
-      toast('Exportiert','success');
-    } catch { toast('Export fehlgeschlagen','error'); }
+  // ===== Export / Import / Sicherungen =====
+  const NOT_IN_SNAPSHOT = new Set([LS_BACKUPS, LS_PANEL_W, LS_ALIVE, LS_REMIND]);
+  function toolKeys() { return Object.keys(localStorage).filter(k => k.startsWith('sfhl_') && !NOT_IN_SNAPSHOT.has(k) && !k.endsWith('_defekt')); }
+  function snapshotAll() { const o = {}; for (const k of toolKeys()) o[k] = localStorage.getItem(k); return o; }
+  function restoreAll(snap) {
+    for (const k of toolKeys()) if (!(k in snap)) localStorage.removeItem(k);
+    for (const k of Object.keys(snap)) if (k.startsWith('sfhl_') && !NOT_IN_SNAPSHOT.has(k)) lsSet(k, String(snap[k]));
+    reloadState();
   }
-  function sanitizeSnippetImport(e) {
-    const trigger = String(e.trigger || '').trim().replace(/\s+/g, '').slice(0, 40);
-    if (!trigger) return null;
-    const body   = sanitizeHtml(String(e.body   || '').slice(0, 50000));
-    const bodyEn = sanitizeHtml(String(e.bodyEn || '').slice(0, 50000));
-    const label  = String(e.label    || trigger).slice(0, 120);
-    const cat    = String(e.category || '').slice(0, 60);
-    return { trigger, label, body, bodyEn, category: cat, richText: true };
+  // Führt eine große Änderung aus: vorher sichern, danach komplett rückgängig machbar.
+  function undoable(reason, msg, change) {
+    const snap = snapshotAll(); pushBackup(reason, snap);
+    change(); reloadState();
+    toast(msg, 'success', 9000, { label: 'Rückgängig', fn: () => { restoreAll(snap); toast('Rückgängig gemacht', 'success'); } });
+  }
+  // Alles neu aus dem Speicher lesen und anzeigen (nach Import, Reset, Änderung in anderem Tab)
+  function reloadState() {
+    _cachedPrefix = null; _caseLang = { url: '', at: 0, lang: '' };
+    RULES = loadRules(); FOLDERS = loadFolders(); SNIPPETS = loadSnippets();
+    syncSettingsUi(); renderRules(); renderSnippets(); renderDokuLinks(); renderBackups(); renderCaseCard();
+    updateBadges(); updatePill(); updateVis(); restartRefresh(); rescanSoon();
   }
 
-  // FIX v4.6.4: Import ersetzt alle Daten \u2014 vorher Snapshot ziehen, damit ein
-  // versehentlicher Import (falsche Datei) per Toast-Button r\u00fcckg\u00e4ngig gemacht werden kann.
-  let _bak = null;
-  function _undoImport() {
-    if (!_bak) return;
-    RULES = _bak.rules; FOLDERS = _bak.folders; SNIPPETS = _bak.snippets;
-    saveRules(); saveFolders(); saveSnippets(true);
-    saveDokuLinks(_bak.dokuLinks); saveCatOrder(_bak.catOrder); saveDokuCatOrder(_bak.dokuCatOrder);
-    renderRules(); renderSnippets(); renderDokuLinks(); rescanSoon(true); updateBadges();
-    _bak = null;
-    toast('Import r\u00fcckg\u00e4ngig gemacht', 'success');
+  const BACKUP_MAX = 3;
+  const BACKUP_REASONS = { import: 'vor Import', team: 'vor Team-Stand', 'reset-all': 'vor „Alles zurücksetzen“', 'reset-rules': 'vor „Markierungen zurücksetzen“', 'reset-snips': 'vor „Snippets zurücksetzen“', restore: 'vor Wiederherstellung' };
+  function loadBackups() { // auch Sicherungen aus 4.10–4.13 (Feld data fehlt dort) bleiben nutzbar
+    try { const a = JSON.parse(localStorage.getItem(LS_BACKUPS) || '[]'); return Array.isArray(a) ? a.filter(x => x && typeof x === 'object') : []; }
+    catch (e) { logErr('Sicherungen', e); return []; }
   }
-  // v4.7.0: Import-Vorschau \u2014 zeigt den Datei-Inhalt und bietet Ersetzen ODER Hinzuf\u00fcgen
-  // (Merge) an, statt kommentarlos alles zu \u00fcberschreiben.
-  function _importSnapshot() {
-    _bak = { rules: RULES.slice(), folders: FOLDERS.slice(), snippets: SNIPPETS.slice(), dokuLinks: loadDokuLinks(), catOrder: loadCatOrder(), dokuCatOrder: loadDokuCatOrder() };
+  function backupData(b) {
+    if (b.data) return b.data;
+    const d = snapshotAll();
+    if (Array.isArray(b.rules)) d[LS_CFG] = JSON.stringify(b.rules);
+    if (Array.isArray(b.folders)) d[LS_FOLDERS] = JSON.stringify(b.folders);
+    if (Array.isArray(b.snippets)) d[LS_SNIP] = JSON.stringify(b.snippets);
+    if (b.prefix) d[LS_PREFIX] = b.prefix;
+    if (b.username) d[LS_UNAME] = b.username;
+    return d;
   }
-  function showImportDialog(summaryHtml, onReplace, onMerge) {
-    document.querySelector('.sfhl-modal-ov')?.remove();
-    const ov = document.createElement('div'); ov.className = 'sfhl-modal-ov';
-    ov.innerHTML = `<div class="sfhl-modal"><h3>Datei importieren</h3><div class="sfhl-modal-body">${summaryHtml}</div><div class="sfhl-modal-acts"><div class="sfhl-btn-sm sfhl-m-cancel" role="button">Abbrechen</div><div class="sfhl-btn-sm sfhl-m-merge" role="button">Hinzuf\u00fcgen</div><div class="sfhl-btn-sm sfhl-btn-primary sfhl-m-replace" role="button">Ersetzen</div></div></div>`;
-    const close = () => ov.remove();
-    ov.onclick = e => { if (e.target === ov) close(); };
-    ov.querySelector('.sfhl-m-cancel').onclick = close;
-    ov.querySelector('.sfhl-m-replace').onclick = () => { close(); onReplace(); };
-    ov.querySelector('.sfhl-m-merge').onclick = () => { close(); onMerge(); };
-    document.documentElement.appendChild(ov);
+  function pushBackup(reason, data = snapshotAll()) {
+    const arr = [{ at: Date.now(), reason, data }, ...loadBackups()].slice(0, BACKUP_MAX);
+    while (arr.length) { // bei vollem Speicher die älteste Sicherung verwerfen
+      try { localStorage.setItem(LS_BACKUPS, JSON.stringify(arr)); break; } catch (e) { arr.pop(); if (!arr.length) logErr('Sicherung zu groß', e); }
+    }
+    renderBackups();
   }
+  function listCount(raw) { return (parseList(raw || '[]', x => x) || []).length; }
+  function renderBackups() {
+    const box = $('.sfhl-backup-list'), arr = loadBackups(), pad = n => String(n).padStart(2, '0');
+    box.innerHTML = arr.map((b, i) => {
+      const d = new Date(b.at || 0), c = backupData(b);
+      return `<div class="sfhl-bk-row"><span>${pad(d.getDate())}.${pad(d.getMonth() + 1)}. ${pad(d.getHours())}:${pad(d.getMinutes())} ${escH(BACKUP_REASONS[b.reason] || '')}<small>${listCount(c[LS_CFG])} Regeln, ${listCount(c[LS_SNIP])} Snippets</small></span><button type="button" class="sfhl-btn-sm" data-bk="${i}">Wiederherstellen</button></div>`;
+    }).join('') || '<p class="sfhl-note">Noch keine. Vor jedem Import und Zurücksetzen wird automatisch gesichert, die letzten drei bleiben erhalten.</p>';
+  }
+  $('.sfhl-backup-list').addEventListener('click', async e => {
+    const btn = e.target.closest('[data-bk]'); if (!btn) return;
+    const b = loadBackups()[+btn.dataset.bk]; if (!b) return;
+    if (await askConfirm('Sicherung wiederherstellen', 'Der jetzige Stand wird vorher gesichert.', 'Wiederherstellen')) {
+      const data = backupData(b);
+      undoable('restore', 'Sicherung wiederhergestellt', () => { for (const k of toolKeys()) localStorage.removeItem(k); for (const k in data) if (k.startsWith('sfhl_')) lsSet(k, String(data[k])); });
+    }
+  });
+
+  function download(data, name) {
+    const dt = new Date(), pad = n => String(n).padStart(2, '0');
+    const a = document.createElement('a');
+    a.href = URL.createObjectURL(new Blob([JSON.stringify(data, null, 2)], { type: 'application/json' }));
+    a.download = `${name}_${dt.getFullYear()}-${pad(dt.getMonth() + 1)}-${pad(dt.getDate())}.txt`;
+    document.body.appendChild(a); a.click(); a.remove();
+    setTimeout(() => URL.revokeObjectURL(a.href), 1000);
+  }
+  const noTeam = list => list.map(({ team, ...x }) => x);
+  function doExport(mode = 'all') {
+    if (mode === 'rules') download({ rules: noTeam(RULES), folders: FOLDERS }, 'sfhl_markierungen');
+    else if (mode === 'snips') download({ snippets: noTeam(SNIPPETS), catOrder: loadCatOrder() }, 'sfhl_snippets');
+    else if (mode === 'doku') download({ dokuLinks: noTeam(loadDokuLinks()), dokuCatOrder: loadDokuCatOrder() }, 'sfhl_doku_links');
+    else {
+      download({
+        rules: RULES, snippets: SNIPPETS, folders: FOLDERS, dokuLinks: loadDokuLinks(), catOrder: loadCatOrder(), dokuCatOrder: loadDokuCatOrder(), prefix: loadPrefix(),
+        settings: {
+          defaultLang: loadLangSetting(), wrapOn: loadWrapOn(), wrapScope: loadWrapScope(), wrapAnrede: loadWrapAnrede(), wrapSignatur: loadWrapSignatur(),
+          refreshSecs: loadRefreshSecs(), refreshOn: loadRefreshOn(), slaBlink: loadSla('blink'), slaSound: loadSla('sound'), slaNotify: loadSla('notify'),
+          legend: loadLegendOn(), rowTag: loadFlag('row_tag'), dupes: loadFlag('dupes'), selRule: loadSelRuleOn(), btnPos: loadBtnPos(), dokuOn: loadDokuOn(), rulesOn: loadRulesOn(), snipOn: loadSnipOn(),
+          fieldMap: loadFieldMap(), missingItems: localStorage.getItem('sfhl_missing_items') || '',
+        },
+        personal: { username: loadUname(), homeAddr: loadHomeAddr() },
+      }, 'sfhl_mein_backup');
+    }
+    toast(mode === 'all' ? 'Backup gespeichert. Es enthält deinen Namen und deine Adresse, bitte nicht weitergeben.' : 'Exportiert', 'success');
+  }
+
+  // ----- Team-Datei: gemeinsamer Stand mit Version, eigene Einträge werden nie überschrieben -----
+  const TEAM_KEYS = { rules: ['term', 'color', 'enabled', 'alarm', 'folder'], snippets: ['trigger', 'label', 'body', 'bodyEn', 'category'], dokuLinks: ['key', 'label', 'type', 'url', 'category'] };
+  function contentHash(kind, e) {
+    let h = 5381; const s = JSON.stringify(TEAM_KEYS[kind].map(k => (k === 'folder' ? folderName(e.folder) : e[k]) ?? ''));
+    for (let i = 0; i < s.length; i++) h = ((h * 33) ^ s.charCodeAt(i)) >>> 0;
+    return h.toString(36);
+  }
+  function folderName(id) { return (FOLDERS.find(f => f.id === id) || {}).name || ''; }
+  function loadTeams() { try { return JSON.parse(localStorage.getItem('sfhl_team') || '{}') || {}; } catch (e) { logErr('Team-Stand', e); return {}; } }
+  async function exportTeam() {
+    const teams = loadTeams(), last = teams._out || { name: '', version: 0 };
+    const r = await dlg({ title: 'Datei für Kollegen', html: '<p>Enthält Regeln, Snippets und Doku-Links. Dein Name, deine Adresse und deine Einstellungen sind nicht dabei.</p>', fields: [{ key: 'name', label: 'Name des Teams', value: last.name, required: true, hint: 'Gleich lassen, damit Kollegen später nur die Änderungen bekommen.' }], buttons: [{ label: `Stand ${last.version + 1} speichern`, value: 'ok', primary: true }] });
+    if (!r) return;
+    const version = last.version + 1, name = r.values.name.slice(0, 60);
+    // Kennung bleibt über Versionen und Weitergabe gleich
+    const strip = list => list.map(({ team, favorite, view, viewLabel, ...e }) => ({ ...e, id: team && team.n === name ? team.tid : e.id }));
+    download({ team: { name, version }, rules: strip(RULES), folders: FOLDERS, snippets: strip(SNIPPETS), dokuLinks: strip(loadDokuLinks()), catOrder: loadCatOrder(), dokuCatOrder: loadDokuCatOrder() }, 'sfhl_team_' + name.replace(/[^\wäöüß-]+/gi, '_'));
+    teams._out = { name, version }; lsSet('sfhl_team', JSON.stringify(teams));
+    toast('Team-Datei gespeichert', 'success');
+  }
+  // Rechnet aus, was der Team-Stand ändern würde, ohne etwas zu speichern.
+  function planTeam(raw) {
+    const n = raw.team.name, plan = { add: 0, upd: 0, del: 0, keep: 0, own: 0 };
+    const folders = FOLDERS.slice(), fileFolders = new Map((raw.folders || []).map(f => [f.id, String(f.name || '')]));
+    const localFolder = id => { const nm = fileFolders.get(id); if (!nm) return null; let f = folders.find(x => x.name === nm); if (!f) folders.push(f = { id: uid(), name: nm }); return f.id; };
+    const hashIn = (kind, e) => { const keep = FOLDERS; FOLDERS = folders; try { return contentHash(kind, e); } finally { FOLDERS = keep; } };
+    const merge = (kind, local, file, clean, same) => {
+      const out = local.slice(), seen = new Set();
+      for (const e of file) {
+        const c = clean(e); if (!c) continue;
+        const tid = String(e.id || ''); if (!tid) continue;
+        seen.add(tid);
+        c.team = { n, tid, h: hashIn(kind, c) };
+        const i = out.findIndex(x => (x.team && x.team.n === n && x.team.tid === tid));
+        if (i >= 0) {
+          if (hashIn(kind, out[i]) !== out[i].team.h) plan.keep++;      // selbst angepasst
+          else if (out[i].team.h !== c.team.h) { out[i] = { ...out[i], ...c, id: out[i].id, favorite: out[i].favorite }; plan.upd++; }
+        } else if (out.some(x => same(x, c))) plan.own++;                 // eigener Eintrag bleibt
+        else { out.push({ ...c, id: uid() }); plan.add++; }
+      }
+      return out.filter(x => { const gone = x.team && x.team.n === n && !seen.has(x.team.tid) && hashIn(kind, x) === x.team.h; if (gone) plan.del++; return !gone; });
+    };
+    if (Array.isArray(raw.rules)) plan.rules = merge('rules', RULES, raw.rules, e => e.term ? normRule({ term: e.term, color: e.color, enabled: e.enabled, alarm: e.alarm, folder: localFolder(e.folder) }) : null, (a, b) => norm(a.term).trim() === norm(b.term).trim());
+    if (Array.isArray(raw.snippets)) plan.snippets = merge('snippets', SNIPPETS, raw.snippets, e => { const s = cleanSnippet(e); return s && normSnip(s); }, (a, b) => a.trigger.toLowerCase() === b.trigger.toLowerCase());
+    if (Array.isArray(raw.dokuLinks)) plan.dokuLinks = merge('dokuLinks', loadDokuLinks(), raw.dokuLinks, cleanDoku, (a, b) => a.key.toLowerCase() === b.key.toLowerCase() && a.url === b.url);
+    plan.folders = folders;
+    return plan;
+  }
+  function addOrder(load, save, extra) { const o = load(); for (const c of (Array.isArray(extra) ? extra : []).map(String)) if (c && !o.includes(c)) o.push(c); save(o); }
+  function applyTeam(raw, plan) {
+    undoable('team', `Team-Stand ${raw.team.version} übernommen`, () => {
+      FOLDERS = plan.folders; saveFolders();
+      if (plan.rules) { RULES = plan.rules; saveRules(); }
+      if (plan.snippets) { SNIPPETS = plan.snippets; saveSnippets(); addOrder(loadCatOrder, saveCatOrder, raw.catOrder); }
+      if (plan.dokuLinks) { saveDokuLinks(plan.dokuLinks); addOrder(loadDokuCatOrder, saveDokuCatOrder, raw.dokuCatOrder); }
+      const t = loadTeams(); t[raw.team.name] = Number(raw.team.version) || 0; lsSet('sfhl_team', JSON.stringify(t));
+    });
+  }
+
+  function cleanSnippet(e) {
+    const trigger = String(e.trigger || '').replace(/\s+/g, '').slice(0, 40);
+    if (!trigger) return null;
+    return { trigger, label: String(e.label || trigger).slice(0, 120), body: sanitizeHtml(String(e.body || '').slice(0, 50000)), bodyEn: sanitizeHtml(String(e.bodyEn || '').slice(0, 50000)), category: String(e.category || '').slice(0, 60), favorite: !!e.favorite, team: e.team };
+  }
+  function cleanDoku(e) {
+    const d = { id: uid(), key: String(e.key || '').slice(0, 24), label: String(e.label || '').slice(0, 100), type: DOKU_TYPES.includes(e.type) ? e.type : 'root', url: String(e.url || '').slice(0, 500), category: String(e.category || '').slice(0, 60), enabled: e.enabled !== false, team: e.team };
+    return isSafeDokuUrl(d.url) ? d : null;
+  }
+  const objs = a => (Array.isArray(a) ? a.filter(x => x && typeof x === 'object') : []);
+
   fileInput.onchange = async ev => {
     const file = ev.target.files?.[0]; if (!file) return;
     let raw;
-    try { raw = JSON.parse(await file.text()); } catch { toast('Ung\u00fcltiges Format','error',3500); return; }
-    const isArr = Array.isArray(raw);
-    const nRules = isArr ? raw.length : (Array.isArray(raw.rules) ? raw.rules.length : 0);
-    const nFold  = !isArr && Array.isArray(raw.folders) ? raw.folders.length : 0;
-    const nSnips = !isArr && Array.isArray(raw.snippets) ? raw.snippets.length : 0;
-    const nDoku  = !isArr && Array.isArray(raw.dokuLinks) ? raw.dokuLinks.length : 0;
-    const hasSet = !isArr && raw.settings && typeof raw.settings === 'object';
-    if (!nRules && !nSnips && !nDoku && !hasSet) { toast('Kein bekanntes Export-Format','error',3500); return; }
-    const parts = [];
-    if (nRules) parts.push(`${nRules} Regel${nRules===1?'':'n'}${nFold ? ` (${nFold} Ordner)` : ''}`);
-    if (nSnips) parts.push(`${nSnips} Snippet${nSnips===1?'':'s'}`);
-    if (nDoku)  parts.push(`${nDoku} Doku-Link${nDoku===1?'':'s'}`);
-    if (hasSet) parts.push('Einstellungen');
-    const summary = `Die Datei enth\u00e4lt:<br><b>${parts.join(' \u00b7 ')}</b><br><br><b>Ersetzen</b> \u00fcberschreibt die vorhandenen Daten der enthaltenen Bereiche.<br><b>Hinzuf\u00fcgen</b> erg\u00e4nzt nur Neues (Duplikate werden \u00fcbersprungen), eigene Einstellungen bleiben unver\u00e4ndert.`;
-    showImportDialog(summary, () => applyImportReplace(raw), () => applyImportMerge(raw));
+    try { raw = JSON.parse(await file.text()); } catch (e) { logErr('Import', e); }
+    if (!raw || typeof raw !== 'object') { toast('Die Datei ist kein gültiger Export.', 'warn'); return; }
+    if (Array.isArray(raw)) raw = { rules: raw };
+    for (const k of ['rules', 'folders', 'snippets', 'dokuLinks']) raw[k] = raw[k] ? objs(raw[k]) : undefined;
+    const pl = (n, one, many) => `${n} ${n === 1 ? one : many}`;
+    if (raw.team && raw.team.name) {
+      raw.team = { name: String(raw.team.name).slice(0, 60), version: Number(raw.team.version) || 0 };
+      const plan = planTeam(raw), have = loadTeams()[raw.team.name];
+      const rows = [[plan.add, 'neu'], [plan.upd, 'geändert'], [plan.del, 'im Team entfernt'], [plan.keep, 'von dir angepasst, bleibt so'], [plan.own, 'hast du schon selbst, bleibt so']].filter(r => r[0]);
+      const change = plan.add + plan.upd + plan.del;
+      const older = have !== undefined && raw.team.version < have ? '<p><b>Achtung:</b> Diese Datei ist älter als dein Stand.</p>' : '';
+      const r = await dlg({ title: `Team „${raw.team.name}“, Stand ${raw.team.version}`, html: `<p>${have === undefined ? 'Noch nicht übernommen.' : 'Du hast Stand ' + escH(have) + '.'}</p>${older}<ul>${rows.map(x => `<li>${x[0]} ${x[1]}</li>`).join('') || '<li>Keine Änderungen</li>'}</ul>`, buttons: change ? [{ label: 'Übernehmen', value: 'ok', primary: true }] : [], cancel: change ? 'Abbrechen' : 'Schließen' });
+      if (r) applyTeam(raw, planTeam(raw));
+      return;
+    }
+    const personal = raw.personal || { username: raw.username, homeAddr: raw.settings?.homeAddr }; // Dateien bis 4.15
+    const nR = raw.rules?.length || 0, nS = raw.snippets?.length || 0, nD = raw.dokuLinks?.length || 0;
+    const fields = [];
+    if (nR) fields.push({ key: 'rules', type: 'checkbox', value: true, label: pl(nR, 'Regel', 'Regeln') });
+    if (nS) fields.push({ key: 'snippets', type: 'checkbox', value: true, label: pl(nS, 'Snippet', 'Snippets') });
+    if (nD) fields.push({ key: 'doku', type: 'checkbox', value: true, label: pl(nD, 'Doku-Link', 'Doku-Links') });
+    if (raw.settings || raw.prefix) fields.push({ key: 'settings', type: 'checkbox', value: !!raw.settings, label: 'Einstellungen', hint: 'nur bei „Ersetzen“' });
+    if (personal.username || personal.homeAddr) fields.push({ key: 'personal', type: 'checkbox', value: false, label: 'Name und Adresse', hint: 'nur bei „Ersetzen“ und nur aus deinem eigenen Backup' });
+    if (!fields.length) { toast('Die Datei enthält nichts, was sich importieren lässt.', 'warn'); return; }
+    const res = await dlg({ title: 'Datei importieren', fields, html: '<p><b>Hinzufügen</b> ergänzt nur, was dir fehlt. <b>Ersetzen</b> überschreibt die angekreuzten Bereiche.</p>', buttons: [{ label: 'Ersetzen', value: 'replace' }, { label: 'Hinzufügen', value: 'merge', primary: true }] });
+    if (!res) return;
+    if (!Object.values(res.values).some(Boolean)) { toast('Nichts angekreuzt.', 'info'); return; }
+    try { res.btn === 'replace' ? importReplace(raw, res.values, personal) : importMerge(raw, res.values); }
+    catch (e) { logErr('Import', e); toast('Import fehlgeschlagen. Unter „Automatische Sicherungen“ liegt der alte Stand.', 'warn', 6000); }
   };
-  function showConfirm(msg, onOk) {
-    const ov = document.createElement('div'); ov.className = 'sfhl-modal-ov';
-    ov.innerHTML = `<div class="sfhl-modal"><h3>Bitte bestätigen</h3><div class="sfhl-modal-body">${msg}</div><div class="sfhl-modal-acts"><div class="sfhl-btn-sm sfhl-m-cancel" role="button">Abbrechen</div><div class="sfhl-btn-sm sfhl-btn-primary sfhl-m-ok" role="button">Deaktivieren</div></div></div>`;
-    document.body.appendChild(ov);
-    const close = () => ov.remove();
-    ov.querySelector('.sfhl-m-cancel').onclick = close;
-    ov.querySelector('.sfhl-m-ok').onclick = () => { close(); onOk(); };
-    ov.addEventListener('click', e => { if (e.target === ov) close(); });
+  function importReplace(raw, sel, personal) {
+    undoable('import', 'Import fertig', () => {
+      if (sel.rules) { lsSet(LS_CFG, JSON.stringify(raw.rules.map(normRule))); lsSet(LS_FOLDERS, JSON.stringify((raw.folders || []).map(normFolder))); }
+      if (sel.snippets) { lsSet(LS_SNIP, JSON.stringify(raw.snippets.map(cleanSnippet).filter(Boolean).map(normSnip))); if (Array.isArray(raw.catOrder)) saveCatOrder(raw.catOrder.map(String)); }
+      if (sel.doku) { saveDokuLinks(raw.dokuLinks.map(cleanDoku).filter(Boolean)); if (Array.isArray(raw.dokuCatOrder)) saveDokuCatOrder(raw.dokuCatOrder.map(String)); }
+      if (sel.settings) {
+        const s = raw.settings || {}, bool = (v, f) => { if (typeof v === 'boolean') f(v); }, str = (v, f) => { if (typeof v === 'string' && v.length < 5000) f(v); };
+        if (PREFIXES.includes(raw.prefix)) savePrefix(raw.prefix);
+        if (['de', 'en', 'auto'].includes(s.defaultLang)) saveDefaultLang(s.defaultLang);
+        bool(s.wrapOn, saveWrapOn); if (s.wrapScope) saveWrapScope(s.wrapScope === 'all' ? 'all' : 'mail');
+        str(s.wrapAnrede, saveWrapAnrede); str(s.wrapSignatur, saveWrapSignatur);
+        if (Number.isFinite(s.refreshSecs)) saveRefreshSecs(s.refreshSecs);
+        bool(s.refreshOn, saveRefreshOn); bool(s.slaBlink, v => saveSla('blink', v)); bool(s.slaSound, v => saveSla('sound', v)); bool(s.slaNotify, v => saveSla('notify', v));
+        bool(s.legend, saveLegendOn); bool(s.rowTag, v => saveFlag('row_tag', v)); bool(s.dupes, v => saveFlag('dupes', v)); bool(s.selRule, saveSelRuleOn);
+        bool(s.dokuOn, saveDokuOn); bool(s.rulesOn, saveRulesOn); bool(s.snipOn, saveSnipOn);
+        if (s.btnPos === 'header' || s.btnPos === 'floating') saveBtnPos(s.btnPos);
+        if (s.fieldMap && typeof s.fieldMap === 'object') { const m = {}; for (const k in FIELD_DEFAULTS) if (s.fieldMap[k]) m[k] = String(s.fieldMap[k]).slice(0, 200); lsSet('sfhl_field_map_v1', JSON.stringify(m)); }
+        str(s.missingItems, v => lsSet('sfhl_missing_items', v));
+      }
+      if (sel.personal) { if (personal.username) saveUname(personal.username); if (personal.homeAddr) saveHomeAddr(personal.homeAddr); }
+    });
   }
-  function applyImportReplace(raw) {
-    try {
-      _importSnapshot();
-      if (Array.isArray(raw)) { RULES = raw.map(e=>({id:e.id||uid(),term:String(e.term||''),color:safeColor(e.color),enabled:e.enabled!==false,alarm:e.alarm===true})); saveRules(); renderRules(); rescanSoon(true); toast(`${RULES.length} Regeln importiert`,'success',8000,{label:'R\u00fcckg\u00e4ngig',fn:_undoImport}); return; }
-      if (raw.rules) { RULES = raw.rules.map(e=>({id:e.id||uid(),term:String(e.term||''),color:safeColor(e.color),enabled:e.enabled!==false,folder:e.folder||null,alarm:e.alarm===true})); saveRules(); renderRules(); rescanSoon(true); }
-      if (raw.folders) { FOLDERS = raw.folders.map(f=>({id:f.id||uid(),name:String(f.name||'')})); saveFolders(); }
-      if (raw.snippets) {
-        const valid = raw.snippets.map(e => { const s = sanitizeSnippetImport(e); return s ? { id: uid(), ...s, favorite: !!e.favorite } : null; }).filter(Boolean);
-        SNIPPETS = valid; saveSnippets(); renderSnippets();
+  function importMerge(raw, sel) {
+    let n = 0;
+    const rules = RULES.slice(), folders = FOLDERS.slice(), snips = SNIPPETS.slice(), doku = loadDokuLinks();
+    if (sel.rules) {
+      const names = new Map((raw.folders || []).map(f => [f.id, String(f.name || '')])), have = new Set(rules.map(r => norm(r.term).trim()));
+      for (const e of raw.rules) {
+        const key = norm(e.term).trim(); if (!key || have.has(key)) continue;
+        const nm = names.get(e.folder); let f = nm && folders.find(x => x.name === nm);
+        if (nm && !f) folders.push(f = { id: uid(), name: nm });
+        rules.push(normRule({ ...e, id: uid(), folder: f ? f.id : null, team: null })); have.add(key); n++;
       }
-      if (raw.prefix && PREFIXES.includes(raw.prefix)) { savePrefix(raw.prefix); setPrefix.value = raw.prefix; }
-      if (raw.username) { saveUname(raw.username); setUname.value = raw.username; }
-      // v4.6.5: Voll-Export einlesen \u2014 Doku-Links, Kategorie-Reihenfolge, Einstellungen
-      if (Array.isArray(raw.dokuLinks)) {
-        const TYPES = ['root','serial','auftrag','order','free'];
-        const clean = raw.dokuLinks.map(e => ({ id:uid(), key:String(e.key||'').slice(0,24), label:String(e.label||'').slice(0,100), type:TYPES.includes(e.type)?e.type:'root', url:String(e.url||'').slice(0,500), category:String(e.category||'').slice(0,60) })).filter(e => isSafeDokuUrl(e.url));
-        saveDokuLinks(clean); renderDokuLinks();
-      }
-      if (Array.isArray(raw.catOrder)) saveCatOrder(raw.catOrder.map(String));
-      if (Array.isArray(raw.dokuCatOrder)) { saveDokuCatOrder(raw.dokuCatOrder.map(String)); renderDokuLinks(); }
-      if (raw.settings && typeof raw.settings === 'object') {
-        const s = raw.settings;
-        if (s.defaultLang === 'de' || s.defaultLang === 'en') { saveDefaultLang(s.defaultLang); setLang.value = s.defaultLang; }
-        if (typeof s.wrapOn === 'boolean') { saveWrapOn(s.wrapOn); wrapCb.checked = s.wrapOn; }
-        if (typeof s.wrapAnrede === 'string') saveWrapAnrede(s.wrapAnrede);
-        if (typeof s.wrapSignatur === 'string') saveWrapSignatur(s.wrapSignatur);
-        if (Number.isFinite(s.refreshSecs)) rfInput.value = String(saveRefreshSecs(s.refreshSecs));
-        if (typeof s.refreshOn === 'boolean') { saveRefreshOn(s.refreshOn); rfCb.checked = s.refreshOn; }
-        if (typeof s.slaBlink === 'boolean') { saveSla('blink', s.slaBlink); slaBlinkCb.checked = s.slaBlink; }
-        if (typeof s.slaSound === 'boolean') { saveSla('sound', s.slaSound); slaSoundCb.checked = s.slaSound; }
-        if (typeof s.slaNotify === 'boolean') { saveSla('notify', s.slaNotify); slaNotifyCb.checked = s.slaNotify; }
-        if (typeof s.legend === 'boolean') { saveLegendOn(s.legend); legendCb.checked = s.legend; }
-        if (typeof s.selRule === 'boolean') { saveSelRuleOn(s.selRule); selRuleCb.checked = s.selRule; }
-        if (s.btnPos === 'header' || s.btnPos === 'floating') { saveBtnPos(s.btnPos); btnPosSel.value = s.btnPos; updateVis(); }
-        if (typeof s.dokuOn === 'boolean') { saveDokuOn(s.dokuOn); dokuEnabledCb.checked = s.dokuOn; }
-        if (typeof s.homeAddr === 'string') { saveHomeAddr(s.homeAddr); setHomeAddr.value = loadHomeAddr(); }
-        updateWrapDropdowns(); updatePill(); restartRefresh();
-      }
-      updateBadges(); toast('Import erfolgreich','success',8000,{label:'R\u00fcckg\u00e4ngig',fn:_undoImport});
-    } catch { toast('Import fehlgeschlagen','error',3500); }
+    }
+    if (sel.snippets) {
+      const have = new Set(snips.map(s => s.trigger.toLowerCase()));
+      for (const e of raw.snippets) { const s = cleanSnippet(e); if (!s || have.has(s.trigger.toLowerCase())) continue; snips.push(normSnip({ ...s, id: uid() })); have.add(s.trigger.toLowerCase()); n++; }
+    }
+    if (sel.doku) {
+      const key = d => d.key.toLowerCase() + '|' + d.url, have = new Set(doku.map(key));
+      for (const e of raw.dokuLinks) { const d = cleanDoku(e); if (!d || have.has(key(d))) continue; doku.push(d); have.add(key(d)); n++; }
+    }
+    if (!n) { toast('Nichts Neues, alle Einträge sind schon vorhanden.', 'info'); return; }
+    undoable('import', n === 1 ? '1 Eintrag hinzugefügt' : n + ' Einträge hinzugefügt', () => {
+      if (sel.rules) { FOLDERS = folders; saveFolders(); RULES = rules; saveRules(); }
+      if (sel.snippets) { SNIPPETS = snips; saveSnippets(); addOrder(loadCatOrder, saveCatOrder, raw.catOrder); }
+      if (sel.doku) { saveDokuLinks(doku); addOrder(loadDokuCatOrder, saveDokuCatOrder, raw.dokuCatOrder); }
+    });
   }
-  // v4.7.0: Merge-Import \u2014 erg\u00e4nzt nur Neues. Duplikat-Kriterien: Regeln \u00fcber das
-  // Stichwort, Snippets \u00fcber den Trigger, Doku-Links \u00fcber Pr\u00e4fix+URL. Regel-Ordner
-  // werden \u00fcber den Namen zusammengef\u00fchrt (IDs der Datei werden remappt).
-  // Einstellungen/Prefix/Name werden beim Merge bewusst NICHT \u00fcbernommen.
-  function applyImportMerge(raw) {
-    try {
-      _importSnapshot();
-      const added = { rules: 0, snippets: 0, doku: 0 };
-      const impRules = Array.isArray(raw) ? raw : (Array.isArray(raw.rules) ? raw.rules : []);
-      if (impRules.length) {
-        const impFolders = (!Array.isArray(raw) && Array.isArray(raw.folders)) ? raw.folders : [];
-        const idToName = new Map(impFolders.map(f => [f.id, String(f.name || '')]));
-        const nameToLocal = new Map(FOLDERS.map(f => [f.name, f.id]));
-        const have = new Set(RULES.map(r => norm(r.term).trim()));
-        for (const e of impRules) {
-          const term = String(e.term || '');
-          if (!term || have.has(norm(term).trim())) continue;
-          let folder = null;
-          const fname = idToName.get(e.folder);
-          if (fname) {
-            if (!nameToLocal.has(fname)) { const nf = { id: uid(), name: fname }; FOLDERS.push(nf); nameToLocal.set(fname, nf.id); }
-            folder = nameToLocal.get(fname);
-          }
-          RULES.push({ id: uid(), term, color: safeColor(e.color), enabled: e.enabled !== false, folder, alarm: e.alarm === true });
-          have.add(norm(term).trim()); added.rules++;
-        }
-        if (added.rules) { saveRules(); saveFolders(); renderRules(); rescanSoon(true); }
-      }
-      if (!Array.isArray(raw) && Array.isArray(raw.snippets)) {
-        const have = new Set(SNIPPETS.map(s => s.trigger.toLowerCase()));
-        for (const e of raw.snippets) {
-          const s = sanitizeSnippetImport(e);
-          if (!s || have.has(s.trigger.toLowerCase())) continue;
-          SNIPPETS.push({ id: uid(), ...s, favorite: !!e.favorite });
-          have.add(s.trigger.toLowerCase()); added.snippets++;
-        }
-        if (Array.isArray(raw.catOrder)) { const o = loadCatOrder(); for (const c of raw.catOrder.map(String)) if (c && !o.includes(c)) o.push(c); saveCatOrder(o); }
-        if (added.snippets) { saveSnippets(); renderSnippets(); }
-      }
-      if (!Array.isArray(raw) && Array.isArray(raw.dokuLinks)) {
-        const TYPES = ['root','serial','auftrag','order','free'];
-        const arr = loadDokuLinks();
-        const have = new Set(arr.map(d => d.key.toLowerCase() + '|' + d.url));
-        for (const e of raw.dokuLinks) {
-          const d = { id: uid(), key: String(e.key||'').slice(0,24), label: String(e.label||'').slice(0,100), type: TYPES.includes(e.type)?e.type:'root', url: String(e.url||'').slice(0,500), category: String(e.category||'').slice(0,60) };
-          const dupKey = d.key.toLowerCase() + '|' + d.url;
-          if (!isSafeDokuUrl(d.url) || have.has(dupKey)) continue;
-          arr.push(d); have.add(dupKey); added.doku++;
-        }
-        if (Array.isArray(raw.dokuCatOrder)) { const o = loadDokuCatOrder(); for (const c of raw.dokuCatOrder.map(String)) if (c && !o.includes(c)) o.push(c); saveDokuCatOrder(o); }
-        if (added.doku) { saveDokuLinks(arr); }
-        renderDokuLinks();
-      }
-      updateBadges();
-      const msg = [];
-      if (added.rules) msg.push(`${added.rules} Regel${added.rules===1?'':'n'}`);
-      if (added.snippets) msg.push(`${added.snippets} Snippet${added.snippets===1?'':'s'}`);
-      if (added.doku) msg.push(`${added.doku} Doku-Link${added.doku===1?'':'s'}`);
-      if (msg.length) toast(msg.join(', ') + ' hinzugef\u00fcgt', 'success', 8000, {label:'R\u00fcckg\u00e4ngig', fn:_undoImport});
-      else { _bak = null; toast('Nichts Neues \u2014 alle Eintr\u00e4ge sind schon vorhanden', 'info', 4000); }
-    } catch { toast('Import fehlgeschlagen','error',3500); }
-  }
-  function doReset() {
-    if (!confirm('Alles auf Standard zur\u00fccksetzen? (Regeln + Snippets)')) return;
-    RULES = RULE_DEFAULTS.map(e=>({...e,id:uid(),folder:null})); saveRules(); renderRules(); rescanSoon(true);
-    FOLDERS = []; saveFolders();
-    SNIPPETS = SNIP_DEFAULTS.map(e=>({...e,id:uid(),favorite:!!e.favorite})); saveSnippets(); renderSnippets();
-    updateBadges(); toast('Zur\u00fcckgesetzt','info');
-  }
+
+  // Änderungen aus anderen Browser-Tabs übernehmen
+  let _syncTimer = null, _renderPending = false;
+  const editingInPanel = () => panel.contains(document.activeElement) && document.activeElement.matches('input:not([type=checkbox]),textarea,select,[contenteditable]');
+  window.addEventListener('storage', e => {
+    if (e.key !== null && !String(e.key).startsWith('sfhl_')) return;
+    if (/^sfhl_(panel_width|alarm|reminders)/.test(e.key || '')) { if (/reminders/.test(e.key)) renderCaseCard(); return; }
+    clearTimeout(_syncTimer);
+    _syncTimer = setTimeout(() => { if (editingInPanel()) _renderPending = true; else reloadState(); }, 150);
+  });
+  panel.addEventListener('focusout', () => setTimeout(() => { if (_renderPending && !editingInPanel()) { _renderPending = false; reloadState(); } }, 250));
 
   // Trefferstatistik: wie viele Zeilen der aktuellen Liste trifft jede Regel
   // (unabhängig von Priorität/first-wins). 3s-Cache, damit die Regel-Suche beim Tippen
   // nicht pro Tastendruck O(Regeln × Zeilen) rechnet.
   let _hitCache = null, _hitCacheAt = 0;
-  function computeRuleHits() {
-    if (Date.now() - _hitCacheAt < 3000) return _hitCache;
+  function computeRuleHits(force) {
+    if (!force && Date.now() - _hitCacheAt < 3000) return _hitCache;
     _hitCacheAt = Date.now(); _hitCache = null;
-    try {
-      if (!isCaseListPage()) return null;
-      const rows = getRows();
-      if (!rows.length) return null;
-      const needCols = anyColRule();
-      const texts = rows.map(row => { const cells = row.querySelectorAll('td'); let t2 = ''; for (const c of cells) t2 += ' ' + (c.innerText || c.textContent || ''); return { txt: t2, cols: needCols ? getRowCols(row) : null }; });
-      const map = new Map();
-      for (const r of RULES) {
-        if (!r.enabled || !r.term) continue;
-        let n = 0;
-        for (const tx of texts) if (matchesRule(tx.txt, r.term, tx.cols)) n++;
-        map.set(r.id, n);
-      }
-      _hitCache = map;
-    } catch {}
-    return _hitCache;
+    if (!_ready || !isCaseListPage()) return null;
+    const rows = getRows(); if (!rows.length) return null;
+    const read = rowReader(), texts = rows.map(read), map = new Map();
+    for (const r of RULES) if (r.enabled && r.term && ruleInView(r)) map.set(r.id, texts.filter(x => matchesRule(x.txt, r.term, x.cols)).length);
+    return (_hitCache = map);
   }
 
   // Build a single rule row DOM element
@@ -2592,8 +2712,11 @@
     const hits = (hitMap && item.enabled && item.term) ? hitMap.get(item.id) : null;
     const hitBadge = (typeof hits === 'number' && hits > 0) ? `<span class="sfhl-hits" title="${hits} Zeile(n) in der aktuellen Liste treffen (unabh\u00e4ngig von Priorit\u00e4t)">${hits}</span>` : '';
     const bell = '<svg viewBox="0 0 24 24"><path d="M18 8a6 6 0 0 0-12 0c0 7-3 9-3 9h18s-3-2-3-9"/><path d="M13.73 21a2 2 0 0 1-3.46 0"/></svg>';
-    const alarmBtn = `<div class="sfhl-ra ${item.alarm?'alarm-on':'alarm-off'} sfhl-alarm-rule" role="button" title="${item.alarm?'SLA-Alarm an \u2014 meldet neue Treffer dieser Regel':'SLA-Alarm aus \u2014 klicken zum Aktivieren'}">${bell}</div>`;
-    row.innerHTML = `<div class="sfhl-grip"><svg viewBox="0 0 24 24"><line x1="8" y1="6" x2="16" y2="6"/><line x1="8" y1="12" x2="16" y2="12"/><line x1="8" y1="18" x2="16" y2="18"/></svg></div>${prioBadge}<input type="text" value="${escH(item.term)}" title="${escH(item.term)}" class="sfhl-r-term"><div class="sfhl-sw" data-color="${col}"><div class="sfhl-sw-fill" style="background:${col}"></div><input type="color" value="${col}" class="sfhl-r-color"></div><div class="sfhl-row-acts">${hitBadge}${alarmBtn}<div class="sfhl-ra ${item.enabled?'toggle-on':'toggle-off'} sfhl-toggle-rule" role="button" title="${item.enabled?'Deaktivieren':'Aktivieren'}">${eye}${item.enabled?'An':'Aus'}</div><div class="sfhl-ra del sfhl-del-rule" role="button" title="L\u00f6schen"><svg viewBox="0 0 24 24"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg></div></div>`;
+    const alarmBtn = `<div aria-pressed="${!!item.alarm}" class="sfhl-ra ${item.alarm?'alarm-on':'alarm-off'} sfhl-alarm-rule" role="button" title="${item.alarm?'Alarm an: meldet neue Treffer dieser Regel':'Alarm aus, klicken zum Einschalten'}">${bell}</div>`;
+    const fName = ruleFlat && item.folder ? folderName(item.folder) : '';
+    const folderTag = fName ? `<span class="sfhl-tag" title="Ordner">${escH(fName)}</span>` : '';
+    const viewTag = item.view ? `<span class="sfhl-tag" title="Gilt nur in dieser Listenansicht">${escH(item.viewLabel)}</span>` : '';
+    row.innerHTML = `<div class="sfhl-grip"><svg viewBox="0 0 24 24"><line x1="8" y1="6" x2="16" y2="6"/><line x1="8" y1="12" x2="16" y2="12"/><line x1="8" y1="18" x2="16" y2="18"/></svg></div>${prioBadge}<input type="text" value="${escH(item.term)}" title="${escH(item.term)}" class="sfhl-r-term"><div class="sfhl-sw" title="Farbe ändern" data-color="${col}"><div class="sfhl-sw-fill" style="background:${col}"></div><input type="color" value="${col}" class="sfhl-r-color"></div><div class="sfhl-row-acts">${hitBadge}${folderTag}${viewTag}${alarmBtn}<div class="sfhl-ra ${item.enabled?'toggle-on':'toggle-off'} sfhl-toggle-rule" role="button" aria-pressed="${item.enabled}" title="${item.enabled?'Regel ist an, klicken zum Ausschalten':'Regel ist aus, klicken zum Einschalten'}">${eye}</div><div class="sfhl-ra sfhl-rule-more" role="button" title="Mehr: Ordner, Ansicht, Löschen"><svg viewBox="0 0 24 24"><circle cx="5" cy="12" r="1"/><circle cx="12" cy="12" r="1"/><circle cx="19" cy="12" r="1"/></svg></div></div>`;
     return row;
   }
 
@@ -2612,10 +2735,12 @@
     // FIX #12: einmalig berechnen, nicht O(n) pro Zeile
     const enabledWithTerm = RULES.filter(r => r.enabled && r.term);
     const hitMap = computeRuleHits(); // Trefferstatistik (null außerhalb von Case-Listen)
-    const ungrouped = filtered.filter(r => !r.folder);
+    // Regeln mit unbekanntem Ordner (z.B. nach Import) erscheinen unter „Ohne Ordner“ statt zu verschwinden
+    const known = new Set(FOLDERS.map(f => f.id));
+    const ungrouped = ruleFlat ? filtered : filtered.filter(r => !known.has(r.folder));
 
     // Ungrouped section header (only when folders exist)
-    if (FOLDERS.length > 0) {
+    if (FOLDERS.length > 0 && !ruleFlat) {
       const uh = document.createElement('div');
       uh.className = 'sfhl-ungrouped-hdr';
       uh.innerHTML = '<svg viewBox="0 0 24 24" style="width:12px;height:12px;stroke:currentColor;fill:none;stroke-width:2"><path d="M13 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V9z"/><polyline points="13 2 13 9 20 9"/></svg> Ohne Ordner';
@@ -2626,7 +2751,7 @@
     listEl.appendChild(ub);
 
     // Folders
-    for (const folder of FOLDERS) {
+    for (const folder of ruleFlat ? [] : FOLDERS) {
       const fRules = filtered.filter(r => r.folder === folder.id);
       // FIX v4.6.4: Bei aktiver Suche Ordner immer aufklappen — sonst sind Treffer
       // in zugeklappten Ordnern unsichtbar und die Suche wirkt kaputt.
@@ -2642,6 +2767,7 @@
       for (const item of fRules) fb.appendChild(makeRuleRow(item, enabledWithTerm, hitMap));
       listEl.appendChild(fb);
     }
+    a11y(listEl);
     updateBadges();
   }
 
@@ -2660,13 +2786,13 @@
     } else {
       RULES.splice(RULES.indexOf(others[pos - 1]), 0, rule);
     }
-    saveRules(); renderRules(); rescanSoon(true);
+    saveRules(); renderRules(); rescanSoon();
     toast('Priorität: #' + pos, 'info', 1500);
   }
   // Rules event delegation
   listEl.addEventListener('change', e => {
     const item = RULES.find(x=>x.id===e.target.closest('.sfhl-row')?.dataset.ruleId); if(!item) return;
-    if(e.target.matches('.sfhl-r-term')){item.term=e.target.value;e.target.title=e.target.value;saveRules();rescanSoon(true);if(invalidRegexIn(item.term).length)toast('Ungültige Regex — Regel wird als einfache Textsuche behandelt','error',4500);}
+    if(e.target.matches('.sfhl-r-term')){item.term=e.target.value;e.target.title=e.target.value;saveRules();rescanSoon();if(invalidRegexIn(item.term).length)toast('Der Ausdruck zwischen den / / ist fehlerhaft. Die Regel sucht jetzt nach dem reinen Text.','warn',4500);}
     if(e.target.matches('.sfhl-rule-prio-inp')){const n=parseInt(e.target.value,10);if(Number.isFinite(n))setRulePriority(item.id,n);else renderRules();}
   });
   // Enter im Prio-Feld bestätigt sofort (change feuert sonst erst beim Verlassen)
@@ -2699,39 +2825,58 @@
     const fdel = e.target.closest('.sfhl-folder-del');
     if (fdel) {
       const fid = fdel.closest('.sfhl-folder-hdr')?.dataset.folderId; if (!fid) return;
-      if (!confirm('Ordner l\u00f6schen? Enthaltene Regeln werden in "Ohne Ordner" verschoben.')) return;
+      const oldF = FOLDERS.slice(), inside = RULES.filter(r => r.folder === fid).map(r => r.id);
       RULES.forEach(r => { if (r.folder === fid) r.folder = null; });
       FOLDERS = FOLDERS.filter(f => f.id !== fid);
-      saveFolders(); saveRules(); renderRules(); rescanSoon(true); toast('Ordner gel\u00f6scht', 'info'); return;
+      saveFolders(); saveRules(); renderRules();
+      toast(inside.length ? 'Ordner gelöscht, die Regeln bleiben erhalten' : 'Ordner gelöscht', 'info', 6000, { label: 'Rückgängig', fn: () => {
+        FOLDERS = oldF.filter(f => f.id === fid || FOLDERS.some(x => x.id === f.id)); saveFolders();
+        RULES.forEach(r => { if (inside.includes(r.id)) r.folder = fid; }); saveRules(); renderRules();
+      } });
+      return;
     }
-    const alm = e.target.closest('.sfhl-alarm-rule'); if(alm){const item=RULES.find(x=>x.id===alm.closest('.sfhl-row')?.dataset.ruleId);if(item){item.alarm=!item.alarm;saveRules();renderRules();toast(item.alarm?'SLA-Alarm für diese Regel an':'SLA-Alarm für diese Regel aus','info');}return;}
-    const tgl = e.target.closest('.sfhl-toggle-rule'); if(tgl){const item=RULES.find(x=>x.id===tgl.closest('.sfhl-row')?.dataset.ruleId);if(item){item.enabled=!item.enabled;saveRules();renderRules();rescanSoon(true);}return;}
-    const del = e.target.closest('.sfhl-del-rule');
-    if(del){
-      const id = del.closest('.sfhl-row')?.dataset.ruleId;
-      const idx = RULES.findIndex(x => x.id === id);
-      if (idx < 0) return;
-      const [removed] = RULES.splice(idx, 1);
-      saveRules(); renderRules(); rescanSoon(true);
-      // Undo: gel\u00f6schte Regel an alter Position wiederherstellen
-      toast('Gel\u00f6scht','info',5000,{label:'R\u00fcckg\u00e4ngig',fn:()=>{
-        RULES.splice(Math.min(idx, RULES.length), 0, removed);
-        saveRules(); renderRules(); rescanSoon(true);
-        toast('Regel wiederhergestellt','success');
-      }});
-    }
+    const more = e.target.closest('.sfhl-rule-more');
+    if (more) { ruleMenu(more.closest('.sfhl-row')?.dataset.ruleId); return; }
+    const alm = e.target.closest('.sfhl-alarm-rule'); if(alm){const item=RULES.find(x=>x.id===alm.closest('.sfhl-row')?.dataset.ruleId);if(item){const on=item.alarm=!item.alarm;saveRules();renderRules();rescanSoon();toast(on?'Alarm für diese Regel an':'Alarm für diese Regel aus','info');}return;}
+    const tgl = e.target.closest('.sfhl-toggle-rule'); if(tgl){const item=RULES.find(x=>x.id===tgl.closest('.sfhl-row')?.dataset.ruleId);if(item){item.enabled=!item.enabled;saveRules();renderRules();rescanSoon();}return;}
   });
+
+  function deleteRule(id) {
+    const idx = RULES.findIndex(x => x.id === id); if (idx < 0) return;
+    const [removed] = RULES.splice(idx, 1);
+    saveRules(); renderRules(); rescanSoon();
+    toast('Regel gelöscht', 'info', 6000, { label: 'Rückgängig', fn: () => { RULES.splice(Math.min(idx, RULES.length), 0, removed); saveRules(); renderRules(); rescanSoon(); } });
+  }
+  // Seltene Aktionen einer Regel. Ordner wechseln geht damit auch ohne Maus.
+  async function ruleMenu(id) {
+    const item = RULES.find(x => x.id === id); if (!item) return;
+    const onList = isCaseListView(), view = item.view || (onList ? currentView() : ''), label = item.view ? item.viewLabel : onList ? currentViewLabel() : '';
+    const res = await dlg({
+      title: item.term.slice(0, 60) || 'Regel',
+      fields: [
+        { key: 'folder', type: 'select', label: 'Ordner', value: item.folder || '', options: [['', 'Ohne Ordner'], ...FOLDERS.map(f => [f.id, f.name])] },
+        { key: 'view', type: 'checkbox', value: !!item.view, disabled: !view, label: view ? `Nur in der Ansicht „${label}“` : 'Nur in einer Listenansicht', hint: view ? '' : 'Dafür zuerst die gewünschte Case-Liste öffnen' },
+      ],
+      buttons: [{ label: 'Löschen', value: 'del', danger: true }, { label: 'Übernehmen', value: 'ok', primary: true }],
+    });
+    if (!res) return;
+    if (res.btn === 'del') { deleteRule(id); return; }
+    const now = RULES.find(x => x.id === id); if (!now) return;
+    now.folder = res.values.folder || null;
+    if (res.values.view) { now.view = view; now.viewLabel = label; } else { delete now.view; delete now.viewLabel; }
+    saveRules(); renderRules(); rescanSoon();
+  }
 
   // Drag & Drop (mit Ordner-Drop-Support)
   listEl.addEventListener('dragstart', e => {
     const r = e.target.closest('.sfhl-row'); if (!r) return;
-    dragSrcId = r.dataset.ruleId; dragSrcFolder = r.dataset.folderId || null;
+    dragSrcId = r.dataset.ruleId;
     r.classList.add('dragging'); e.dataTransfer.effectAllowed = 'move'; e.dataTransfer.setData('text/plain', dragSrcId);
   });
   listEl.addEventListener('dragend', e => {
     const r = e.target.closest('.sfhl-row'); if (r) r.classList.remove('dragging');
     listEl.querySelectorAll('.drag-over-top,.drag-over-bot,.drag-over-folder').forEach(el => el.classList.remove('drag-over-top','drag-over-bot','drag-over-folder'));
-    dragSrcId = null; dragSrcFolder = null;
+    dragSrcId = null;
   });
   listEl.addEventListener('dragover', e => {
     e.preventDefault(); e.dataTransfer.dropEffect = 'move';
@@ -2751,32 +2896,32 @@
     // Drop on folder header → in diesen Ordner verschieben
     const fhdr = e.target.closest('.sfhl-folder-hdr');
     if (fhdr && !e.target.closest('.sfhl-folder-del')) {
-      srcItem.folder = fhdr.dataset.folderId || null; saveRules(); renderRules(); rescanSoon(true); toast('In Ordner verschoben', 'info'); return;
+      srcItem.folder = fhdr.dataset.folderId || null; saveRules(); renderRules(); rescanSoon(); toast('In Ordner verschoben', 'info'); return;
     }
     // Drop on ungrouped area → aus Ordner entfernen
-    const ub = e.target.closest('.sfhl-ungrouped-body,.sfhl-ungrouped-hdr');
+    const ub = !ruleFlat && e.target.closest('.sfhl-ungrouped-body,.sfhl-ungrouped-hdr');
     if (ub && !e.target.closest('.sfhl-row')) {
-      srcItem.folder = null; saveRules(); renderRules(); rescanSoon(true); toast('Aus Ordner entfernt', 'info'); return;
+      srcItem.folder = null; saveRules(); renderRules(); rescanSoon(); toast('Aus Ordner entfernt', 'info'); return;
     }
     // Drop on rule row → reorder + ggf. Ordner wechseln
     const r = e.target.closest('.sfhl-row'); if (!r) return;
     const tid = r.dataset.ruleId; if (dragSrcId === tid) return;
     const si = RULES.findIndex(x => x.id === dragSrcId), ti = RULES.findIndex(x => x.id === tid);
     if (si < 0 || ti < 0) return;
-    srcItem.folder = RULES[ti].folder || null; // Ordner des Ziels uebernehmen
+    if (!ruleFlat) srcItem.folder = RULES[ti].folder || null; // Ordner des Ziels übernehmen, außer in der Ansicht nach Priorität
     const [m] = RULES.splice(si, 1);
     const newTi = RULES.findIndex(x => x.id === tid);
     const rect = r.getBoundingClientRect();
     RULES.splice(e.clientY < rect.top + rect.height / 2 ? newTi : newTi + 1, 0, m);
-    saveRules(); renderRules(); rescanSoon(true); toast('Reihenfolge ge\u00e4ndert', 'info');
+    saveRules(); renderRules(); rescanSoon(); toast('Reihenfolge ge\u00e4ndert', 'info');
   });
   renderRules();
 
   // Ordner-Erstellen Button
-  $('.sfhl-folder-add-btn').onclick = () => {
-    const name = prompt('Ordnername:');
-    if (!name || !name.trim()) return;
-    FOLDERS.push({ id: uid(), name: name.trim() });
+  $('.sfhl-folder-add-btn').onclick = async () => {
+    const name = (await askText('Neuer Ordner', 'Name')).slice(0, 60);
+    if (!name) return;
+    FOLDERS.push({ id: uid(), name });
     saveFolders(); renderRules(); toast('Ordner erstellt', 'success');
   };
 
@@ -2848,6 +2993,7 @@
     }
     snipListEl.innerHTML = '';
     snipListEl.appendChild(frag);
+    a11y(snipListEl);
     updateBadges();
     updateCatDatalist();
     updateSnipInsertDropdown();
@@ -2880,6 +3026,20 @@
     const prefix = loadPrefix();
     sel.innerHTML = '<option value="">+ Vorlage</option>' +
       SNIPPETS.map(s => `<option value="${escH(s.id)}">${escH(prefix+s.trigger)} — ${escH(s.label)}</option>`).join('');
+  }
+
+  function copyText(text, msg) {
+    return navigator.clipboard.writeText(text).then(() => toast(msg, 'success', 2500), e => { logErr('Zwischenablage', e); toast('Kopieren hat nicht geklappt. Bitte einmal in die Seite klicken und erneut versuchen.', 'warn'); });
+  }
+  async function copySnippet(snip) {
+    const { html, lang } = buildBody(snip, loadDefaultLang(), false), inputs = new Map(), asked = collectInputs(html);
+    if (asked.length) {
+      const res = await dlg({ title: snip.label, fields: asked.map(a => a.options ? { key: a.key, label: a.label, type: 'select', options: a.options, value: a.options[0] } : { key: a.key, label: a.label }), buttons: [{ label: 'Kopieren', value: 'ok', primary: true }] });
+      if (!res) return;
+      for (const a of asked) inputs.set(a.key, res.values[a.key]);
+    }
+    if (NEEDS_CONTACT.test(html) && !_contactApiDisabled && !currentContact()) await Promise.race([prefetchContactApi(), new Promise(r => setTimeout(r, 2500))]);
+    copyText(htmlToPlain(resolvePlaceholders(resolveLinks(html), { lang, inputs })).replaceAll('{|}', ''), 'In Zwischenablage kopiert');
   }
 
   // Click snippet row or folder header -> open editor
@@ -2919,15 +3079,7 @@
     const copyBtn = e.target.closest('.sfhl-snip-copy');
     if (copyBtn) {
       e.stopPropagation();
-      const snip = SNIPPETS.find(s => s.id === copyBtn.dataset.copyId); if (!snip) return;
-      // FIX v4.6.4: Standard-Sprache respektieren — bei EN wird die EN-Variante kopiert (falls vorhanden)
-      const bodyForCopy = (loadDefaultLang() === 'en' && snip.bodyEn) ? snip.bodyEn : snip.body;
-      let resolved = resolvePlaceholders(bodyForCopy);
-      const plain = htmlToPlain(resolveLinks(resolved, false)).replace(/\{[|]?\}/g, '');
-      navigator.clipboard.writeText(plain).then(
-        () => toast('In Zwischenablage kopiert', 'success', 1800),
-        () => toast('Kopieren fehlgeschlagen', 'error')
-      );
+      const snip = SNIPPETS.find(s => s.id === copyBtn.dataset.copyId); if (snip) copySnippet(snip);
       return;
     }
     // Stern-Toggle (Favorit)
@@ -2942,18 +3094,18 @@
     }
     const row = e.target.closest('.sfhl-snip-row'); if (!row) return;
     const snip = SNIPPETS.find(s => s.id === row.dataset.snipId); if (!snip) return;
-    openSnipEditor(snip);
+    leaveEditor(() => openSnipEditor(snip));
   });
 
   // Ordner umbenennen per Doppelklick (#7)
-  snipListEl.addEventListener('dblclick', e => {
+  snipListEl.addEventListener('dblclick', async e => {
     const nameEl = e.target.closest('.sfhl-cat-name');
     if (!nameEl) return;
     const ch = nameEl.closest('.sfhl-cat-hdr'); if (!ch) return;
     const oldCat = ch.dataset.cat;
     if (oldCat === '★ Favoriten' || oldCat === '(Kein Ordner)') return;
-    const newCat = prompt('Ordner umbenennen:', oldCat);
-    if (!newCat || !newCat.trim() || newCat.trim() === oldCat) return;
+    const newCat = (await askText('Ordner umbenennen', 'Name', oldCat)).slice(0, 60);
+    if (!newCat || newCat === oldCat || newCat === '★ Favoriten' || newCat === '(Kein Ordner)') return;
     SNIPPETS.forEach(s => { if (s.category === oldCat) s.category = newCat.trim(); });
     if (collapsedSnipCats.has(oldCat)) { collapsedSnipCats.delete(oldCat); collapsedSnipCats.add(newCat.trim()); }
     // v4.6.5: gespeicherte Ordner-Reihenfolge mit umbenennen
@@ -2986,24 +3138,33 @@
     e.preventDefault();
     snipListEl.querySelectorAll('.sfhl-sn-over-top,.sfhl-sn-over-bot').forEach(el => el.classList.remove('sfhl-sn-over-top','sfhl-sn-over-bot'));
     if (!_snipDragId) return;
+    const hdr = e.target.closest('.sfhl-cat-hdr'), dragged = SNIPPETS.find(s => s.id === _snipDragId);
+    if (hdr && dragged && hdr.dataset.cat !== '★ Favoriten') { // auf die Ordnerzeile gezogen
+      dragged.category = hdr.dataset.cat === '(Kein Ordner)' ? '' : hdr.dataset.cat;
+      saveSnippets(); renderSnippets(); toast('Verschoben nach „' + (dragged.category || 'Kein Ordner') + '“', 'info'); return;
+    }
     const tRow = e.target.closest('.sfhl-snip-row'); if (!tRow || tRow.dataset.snipId === _snipDragId) return;
     const si = SNIPPETS.findIndex(s => s.id === _snipDragId);
     const ti = SNIPPETS.findIndex(s => s.id === tRow.dataset.snipId);
     if (si < 0 || ti < 0) return;
+    // Ordner des Ziels übernehmen. In „Favoriten“ wird nur sortiert, dort liegen Snippets aus allen Ordnern.
+    const cat = tRow.closest('.sfhl-cat-body')?.previousElementSibling?.dataset.cat;
+    const target = cat === '(Kein Ordner)' ? '' : cat, changed = cat && cat !== '★ Favoriten' && SNIPPETS[si].category !== target;
+    if (changed) SNIPPETS[si].category = target;
     const [moved] = SNIPPETS.splice(si, 1);
     const newTi = SNIPPETS.findIndex(s => s.id === tRow.dataset.snipId);
     const rect = tRow.getBoundingClientRect();
     SNIPPETS.splice(e.clientY < rect.top + rect.height / 2 ? newTi : newTi + 1, 0, moved);
-    saveSnippets(); renderSnippets(); toast('Reihenfolge geändert', 'info');
+    saveSnippets(); renderSnippets(); toast(changed ? 'Verschoben nach „' + (target || 'Kein Ordner') + '“' : 'Reihenfolge geändert', 'info');
   });
 
   // Add snippet
   $('.sfhl-snip-add-toggle').onclick = () => {
-    openSnipEditor(null); // null = add mode
+    leaveEditor(() => openSnipEditor(null));
   };
   // v4.6.6: Snippet-Ordner erstellen (wie bei Markierung)
-  $('.sfhl-snip-folder-add-btn').onclick = () => {
-    const name = (prompt('Name des neuen Ordners:') || '').trim().slice(0, 60);
+  $('.sfhl-snip-folder-add-btn').onclick = async () => {
+    const name = (await askText('Neuer Ordner', 'Name')).slice(0, 60);
     if (!name) return;
     if (name === '★ Favoriten' || name === '(Kein Ordner)') { toast('Dieser Name ist reserviert', 'error'); return; }
     const o = loadCatOrder();
@@ -3018,6 +3179,25 @@
   // verloren, und Abbrechen nach Sprachwechsel persistierte Änderungen ungewollt.
   let _editorBodies = { de: '', en: '' };
 
+  let _editorStart = ''; // Stand beim Öffnen, um ungespeicherte Änderungen zu erkennen
+  function editorState() {
+    const b = { ..._editorBodies, [_editorLang]: $('.sfhl-rte-body').innerHTML };
+    return JSON.stringify([$('.sfhl-ed-trigger').value, $('.sfhl-ed-label').value, $('.sfhl-ed-category').value, b.de, b.en]);
+  }
+  function closeEditor() {
+    snipEditor.classList.remove('vis'); editingSnipId = null;
+    panel.querySelector('[data-tab="snippets"].sfhl-tab-content .sfhl-add-bar').style.display = 'flex';
+  }
+  // Vor dem Verlassen fragen, wenn etwas ungespeichert ist
+  async function leaveEditor(next) {
+    if (snipEditor.classList.contains('vis') && editorState() !== _editorStart) {
+      const r = await dlg({ title: 'Änderungen speichern?', html: '<p>Das offene Snippet hat ungespeicherte Änderungen.</p>', cancel: 'Weiter bearbeiten', buttons: [{ label: 'Verwerfen', value: 'drop', danger: true }, { label: 'Speichern', value: 'save', primary: true }] });
+      if (!r) return;
+      if (r.btn === 'save' && !await saveEditor()) return;
+    }
+    next();
+  }
+
   function openSnipEditor(snip) {
     editingSnipId = snip ? snip.id : null;
     _editorLang = 'de';
@@ -3027,8 +3207,8 @@
     $('.sfhl-ed-category').value = snip ? snip.category : '';
     const rb = $('.sfhl-rte-body');
     _editorBodies = {
-      de: snip ? (snip.richText ? snip.body : escH(snip.body).replace(/\n/g,'<br>')) : '',
-      en: snip ? (snip.bodyEn || '') : ''
+      de: snip ? sanitizeHtml(snip.body) : '',
+      en: snip ? sanitizeHtml(snip.bodyEn || '') : ''
     };
     rb.innerHTML = _editorBodies.de;
     // Sprach-Tabs zurücksetzen (#34)
@@ -3038,7 +3218,9 @@
     snipEditor.classList.add('vis');
     panel.querySelector('[data-tab="snippets"] .sfhl-add-bar').style.display = 'none';
     updateSnipInsertDropdown();
-    setTimeout(() => { $('.sfhl-ed-trigger').focus(); updateCounter(); }, 50);
+    _editorStart = editorState();
+    updateCounter();
+    setTimeout(() => { if (snipEditor.classList.contains('vis') && !snipEditor.contains(document.activeElement)) $('.sfhl-ed-trigger').focus(); }, 50);
   }
 
   // Sprach-Tab wechseln (#34)
@@ -3053,10 +3235,26 @@
     _editorLang = lang;
     snipEditor.querySelectorAll('.sfhl-lang-tab').forEach(t => t.classList.toggle('active', t.dataset.lang === lang));
     rb.innerHTML = _editorBodies[lang] || '';
+    const sp = snipEditor.querySelector('.sfhl-spell-lang'); rb.setAttribute('lang', lang); sp.dataset.lang = lang; sp.textContent = 'Rechtschreibung: ' + lang.toUpperCase();
+    updateCounter();
   });
 
 
 
+  // Auswahl im Editor merken, weil ein Dialog den Fokus nimmt. Rückgabe von back(): war nichts markiert?
+  function keepEditorSelection() {
+    const rb = $('.sfhl-rte-body'), sel = window.getSelection();
+    const r = sel.rangeCount && rb.contains(sel.anchorNode) ? sel.getRangeAt(0).cloneRange() : null;
+    return () => {
+      rb.focus();
+      const s = window.getSelection(), x = r || document.createRange();
+      if (!r) { x.selectNodeContents(rb); x.collapse(false); }
+      s.removeAllRanges(); s.addRange(x);
+      return x.collapsed;
+    };
+  }
+  // Toolbar per Tastatur bedienbar: Klick ohne vorheriges mousedown (Enter/Leertaste) weiterreichen
+  snipEditor.addEventListener('click', e => { if (e.detail === 0) { const b = e.target.closest('.sfhl-rtb'); if (b) { $('.sfhl-rte-body').focus(); b.dispatchEvent(new MouseEvent('mousedown', { bubbles: true, cancelable: true })); } } });
   // Toolbar button handler
   snipEditor.addEventListener('mousedown', e => {
     const btn = e.target.closest('.sfhl-rtb'); if (!btn) return;
@@ -3064,7 +3262,14 @@
     const cmd = btn.dataset.cmd;
     if (cmd) { document.execCommand(cmd, false, null); return; }
     if (btn.classList.contains('sfhl-rtb-link')) {
-      const url = prompt('URL eingeben:'); if (url) document.execCommand('createLink', false, url);
+      const back = keepEditorSelection();
+      askText('Link einfügen', 'Adresse', 'https://').then(url => {
+        if (!url || url === 'https://') return;
+        if (!/^(https?:|mailto:|tel:)/i.test(url)) url = 'https://' + url;
+        const empty = back();
+        if (empty) document.execCommand('insertHTML', false, `<a href="${escH(url)}">${escH(url)}</a>`);
+        else document.execCommand('createLink', false, url);
+      });
       return;
     }
     if (btn.classList.contains('sfhl-rtb-clear')) {
@@ -3078,11 +3283,10 @@
     }
     // Markdown-Import (#44)
     if (btn.classList.contains('sfhl-rtb-markdown')) {
-      const md = prompt('Markdown einfügen (wird in HTML konvertiert):');
-      if (md) {
-        const html = sanitizeHtml(markdownToHtml(md));
-        document.execCommand('insertHTML', false, html);
-      }
+      const back = keepEditorSelection();
+      askText('Markdown einfügen', 'Text', '', { type: 'textarea' }).then(md => {
+        if (md) { back(); document.execCommand('insertHTML', false, sanitizeHtml(markdownToHtml(escH(md)))); updateCounter(); }
+      });
     }
   });
 
@@ -3107,9 +3311,9 @@
     { code:'{kundennr}', label:'SAP-Kundennr.' },
     { code:'{strasse}', label:'Straße' },
     { code:'{ort}', label:'Ort' },
-    { code:'{loesung}', label:'Lösungstext' },
     { code:'{|}', label:'Cursor-Position' },
-    { code:'{eingabe:Bezeichnung}', label:'Eingabe-Variable (anpassen!)' },
+    { code:'{eingabe:Bezeichnung}', label:'fragt beim Einfügen nach' },
+    { code:'{auswahl:Weg:Telefon|Teams}', label:'Auswahlliste beim Einfügen' },
     { code:'{!Case.CaseNumber}', label:'SF: Vorgangsnummer' },
     { code:'{!Case.Subject}', label:'SF: Betreff' },
     { code:'{!Contact.Salutation}', label:'SF: Anrede' },
@@ -3123,17 +3327,10 @@
 
   function showPhPicker(btn) {
     if (phPicker.classList.contains('vis')) { phPicker.classList.remove('vis'); return; }
-    // Werte aus Cache auflösen für Vorschau
-    // FIX v4.6.4: Steuerzeichen als Trenner statt "|" — Feldwerte können Pipes enthalten
-    // (z. B. Firmenname "A | B"), was die Zuordnung verschoben hätte.
-    const SEP = '\u0001';
-    const resolved = resolvePlaceholders(['{name}','{datum}','{case}','{nachname}','{kontakt}','{telefon}','{firma}','{seriennummer}'].join(SEP));
-    const vals = resolved.split(SEP);
-    const valMap = { '{name}':vals[0], '{datum}':vals[1], '{case}':vals[2], '{nachname}':vals[3], '{kontakt}':vals[4], '{telefon}':vals[5], '{firma}':vals[6], '{seriennummer}':vals[7] };
-
-    phPicker.innerHTML = '<div class="sfhl-ph-hdr">Platzhalter wählen — Klick zum Einfügen</div>' +
+    const get = caseValues();
+    phPicker.innerHTML = '<div class="sfhl-ph-hdr">Platzhalter einfügen</div>' +
       ALL_PLACEHOLDERS.map(p => {
-        const val = valMap[p.code] || (p.code.startsWith('{!') ? '(API)' : '');
+        const m = p.code.match(/^\{(\w+)\}$/), val = m ? get(m[1] === 'kunde' ? 'firma' : m[1]) : '';
         return `<div class="sfhl-ph-item" data-code="${escH(p.code)}"><span class="sfhl-ph-code">${escH(p.code)}</span><span class="sfhl-ph-val" title="${escH(val)}">${escH(p.label)}${val && val !== p.code ? ' → '+escH(val) : ''}</span></div>`;
       }).join('');
 
@@ -3142,7 +3339,7 @@
     if (left + 300 > window.innerWidth) left = window.innerWidth - 310;
     if (top + 320 > window.innerHeight) top = rect.top - 325;
     phPicker.style.top = top + 'px'; phPicker.style.left = left + 'px';
-    phPicker.classList.add('vis');
+    phPicker.classList.add('vis'); a11y(phPicker); phPicker.scrollTop = 0;
   }
 
   phPicker.addEventListener('click', e => {
@@ -3203,7 +3400,7 @@
     const next = cur === 'de' ? 'en' : cur === 'en' ? 'de-CH' : 'de';
     const labels = { 'de':'DE', 'en':'EN', 'de-CH':'DE-CH' };
     sp.dataset.lang = next;
-    sp.textContent = `🔤 Sprachprüfung: ${labels[next]}`;
+    sp.textContent = `Rechtschreibung: ${labels[next]}`;
     if (rb) rb.setAttribute('lang', next);
   });
 
@@ -3223,8 +3420,8 @@
         .replace(/<p[^>]*>\s*<\/p>/gi, '')
         .replace(/<div[^>]*>\s*<\/div>/gi, '')
         .replace(/(<br\s*\/?>\s*){3,}/gi, '<br><br>')
-        .replace(/\n{3,}/g, '\n\n');
-      html = sanitizeHtml(html);
+        .replace(/\s*\n\s*/g, ' '); // Umbrüche im HTML-Quelltext sind keine Zeilenumbrüche
+      html = flattenBlocks(sanitizeHtml(html));
       document.execCommand('insertHTML', false, html);
     } else {
       const text = e.clipboardData.getData('text/plain');
@@ -3242,73 +3439,43 @@
     });
   }
 
-  // Vorlage in RTE-Editor einfügen
+  // Anderes Snippet als Vorlage übernehmen. Platzhalter bleiben stehen, sonst stünden Kundendaten fest im Text.
   snipEditor.querySelector('.sfhl-rtb-snip-insert').addEventListener('change', function() {
-    const id = this.value; this.value = ''; if (!id) return;
-    const snip = SNIPPETS.find(s => s.id === id); if (!snip) return;
-    const resolved = resolvePlaceholders(snip.body);
-    const rb = $('.sfhl-rte-body'); rb.focus();
-    if (snip.richText) {
-      let html = resolveLinks(resolved, true);
-      html = sanitizeHtml(html.replace(/\n/g, '<br>')).replace('{|}','');
-      document.execCommand('insertHTML', false, html);
-    } else {
-      document.execCommand('insertText', false, resolveLinks(resolved, false).replace('{|}',''));
-    }
+    const snip = SNIPPETS.find(s => s.id === this.value); this.value = ''; if (!snip) return;
+    const rb = $('.sfhl-rte-body');
+    if (!rb.contains(window.getSelection().anchorNode)) { rb.focus(); window.getSelection().selectAllChildren(rb); window.getSelection().collapseToEnd(); } else rb.focus();
+    document.execCommand('insertHTML', false, flattenBlocks(sanitizeHtml((_editorLang === 'en' && snip.bodyEn) || snip.body)));
+    updateCounter();
   });
 
-  $('.sfhl-ed-cancel').onclick = () => {
-    snipEditor.classList.remove('vis');
-    panel.querySelector('[data-tab="snippets"] .sfhl-add-bar').style.display = 'flex';
-    editingSnipId = null;
-  };
+  $('.sfhl-ed-cancel').onclick = () => leaveEditor(closeEditor);
 
-  $('.sfhl-ed-save').onclick = () => {
-    // FIX v4.6.4: Leerzeichen im Trigger entfernen — Trigger mit Leerzeichen sind
-    // über das Tippen nie erreichbar (Wortgrenze beendet die Trigger-Erkennung).
-    const trigger = ($('.sfhl-ed-trigger').value||'').replace(/\s+/g,'').replace(/^[;/:!@]+/,''); // strip prefix chars + whitespace
-    if (!trigger) { $('.sfhl-ed-trigger').focus(); return; }
-    // QF1: Doppelte Trigger machen Auto-Wrap + Einfügen mehrdeutig (erstes gefundenes Snippet gewinnt)
-    const dup = SNIPPETS.find(s => s.trigger.toLowerCase() === trigger.toLowerCase() && s.id !== editingSnipId);
-    if (dup && !confirm(`Trigger "${loadPrefix()+trigger}" existiert bereits ("${dup.label}").\nTrotzdem speichern? Beim Einfügen gewinnt das zuerst gefundene Snippet.`)) {
-      $('.sfhl-ed-trigger').focus(); return;
-    }
-    const rb = $('.sfhl-rte-body');
-    const existingSnip = editingSnipId ? SNIPPETS.find(s => s.id === editingSnipId) : null;
-    // FIX v4.6.4 (Bug 4): beide Sprachvarianten aus dem Editor-Puffer lesen —
-    // der DE-Text bleibt auch erhalten, wenn gerade der EN-Tab aktiv ist (auch bei neuen Snippets).
-    _editorBodies[_editorLang] = rb.innerHTML || '';
-    const deBody = _editorBodies.de;
-    const enBody = _editorBodies.en;
-    const data = { trigger, label: $('.sfhl-ed-label').value.trim() || trigger, body: deBody, bodyEn: enBody, richText: true, category: $('.sfhl-ed-category').value.trim(), favorite: existingSnip ? !!existingSnip.favorite : false };
-    // v4.6.6: neuen Ordner in die Reihenfolge-Liste aufnehmen
-    if (data.category) { const _o = loadCatOrder(); if (!_o.includes(data.category)) { _o.push(data.category); saveCatOrder(_o); } }
-    if (editingSnipId) {
-      const snip = SNIPPETS.find(s => s.id === editingSnipId);
-      if (snip) Object.assign(snip, data);
-    } else {
-      SNIPPETS.push({ id: uid(), ...data });
-    }
-    saveSnippets(); renderSnippets();
-    snipEditor.classList.remove('vis');
-    panel.querySelector('[data-tab="snippets"] .sfhl-add-bar').style.display = 'flex';
-    // FIX #11: wasEditing vor dem Nullsetzen merken — sonst zeigt Toast immer 'erstellt'
-    const wasEditing = !!editingSnipId;
-    editingSnipId = null;
-    toast(wasEditing ? 'Snippet aktualisiert' : 'Snippet erstellt', 'success');
-  };
+  async function saveEditor() {
+    // Leerzeichen und Prefix-Zeichen entfernen, ein Trigger mit Leerzeichen wäre nicht tippbar
+    const trigger = ($('.sfhl-ed-trigger').value||'').replace(/\s+/g,'').replace(/^[;/:!@]+/,'').slice(0, 40);
+    if (!trigger) { toast('Bitte einen Trigger eintragen.', 'warn'); $('.sfhl-ed-trigger').focus(); return false; }
+    const id = editingSnipId;
+    const dup = SNIPPETS.find(s => s.trigger.toLowerCase() === trigger.toLowerCase() && s.id !== id);
+    if (dup && !await askConfirm('Trigger doppelt', `„${loadPrefix()+trigger}“ gehört schon zu „${dup.label}“. Beide erscheinen dann im Dropdown.`, 'Trotzdem speichern')) { $('.sfhl-ed-trigger').focus(); return false; }
+    _editorBodies[_editorLang] = $('.sfhl-rte-body').innerHTML || '';
+    const clean = h => { const x = flattenBlocks(sanitizeHtml(h)); return htmlToPlain(x) ? x : ''; };
+    const data = { trigger, label: $('.sfhl-ed-label').value.trim() || trigger, body: clean(_editorBodies.de), bodyEn: clean(_editorBodies.en), category: $('.sfhl-ed-category').value.trim().slice(0, 60) };
+    if (data.category) { const o = loadCatOrder(); if (!o.includes(data.category)) { o.push(data.category); saveCatOrder(o); } }
+    const snip = id && SNIPPETS.find(s => s.id === id);
+    if (snip) Object.assign(snip, data); else SNIPPETS.push(normSnip(data));
+    saveSnippets(); renderSnippets(); closeEditor();
+    toast(snip ? 'Snippet aktualisiert' : 'Snippet erstellt', 'success');
+    return true;
+  }
+  $('.sfhl-ed-save').onclick = () => saveEditor();
 
   $('.sfhl-ed-delete').onclick = () => {
     if (!editingSnipId) return;
     const _delIdx = SNIPPETS.findIndex(s => s.id === editingSnipId);
     if (_delIdx < 0) return;
     const snip = SNIPPETS[_delIdx];
-    if (!confirm(`Snippet "${snip?.label||editingSnipId}" wirklich löschen?`)) return;
     SNIPPETS = SNIPPETS.filter(s => s.id !== editingSnipId);
-    saveSnippets(); renderSnippets();
-    snipEditor.classList.remove('vis');
-    panel.querySelector('[data-tab="snippets"] .sfhl-add-bar').style.display = 'flex';
-    editingSnipId = null;
+    saveSnippets(); renderSnippets(); closeEditor();
     // Undo: gel\u00f6schtes Snippet an alter Position wiederherstellen
     toast('Snippet gel\u00f6scht', 'info', 5000, {label:'R\u00fcckg\u00e4ngig',fn:()=>{
       SNIPPETS.splice(Math.min(_delIdx, SNIPPETS.length), 0, snip);
@@ -3322,13 +3489,13 @@
     if (!editingSnipId) return;
     const orig = SNIPPETS.find(s => s.id === editingSnipId); if (!orig) return;
     const rb = $('.sfhl-rte-body');
-    const copy = { ...orig, id: uid(), trigger: orig.trigger + '2', label: orig.label + ' (Kopie)',
+    const copy = { ...orig, id: uid(), trigger: orig.trigger + '2', team: null, label: orig.label + ' (Kopie)',
       body: _editorLang === 'de' ? rb.innerHTML : orig.body,
       bodyEn: _editorLang === 'en' ? rb.innerHTML : (orig.bodyEn||''),
       favorite: false };
     SNIPPETS.push(copy);
     saveSnippets(); renderSnippets();
-    openSnipEditor(copy);
+    openSnipEditor(SNIPPETS.find(s => s.id === copy.id));
     toast('Kopie erstellt', 'success');
   };
 
@@ -3337,25 +3504,29 @@
   // Settings
   setPrefix.onchange = () => { savePrefix(setPrefix.value); renderSnippets(); updateWrapDropdowns(); };
   setUname.onchange = () => saveUname(setUname.value);
+  wrapScopeSel.onchange = () => saveWrapScope(wrapScopeSel.value);
+  for (const [cb, key] of FLAG_CBS) cb.onchange = () => { saveFlag(key, cb.checked); rescanSoon(); };
+  missingEl.onchange = () => { const v = missingEl.value.trim(); if (v && v !== MISSING_DEFAULT) lsSet('sfhl_missing_items', v.slice(0, 2000)); else { localStorage.removeItem('sfhl_missing_items'); syncSettingsUi(); } };
+  panel.querySelectorAll('[data-map]').forEach(el => { el.onchange = () => { const m = loadFieldMap(), v = el.value.trim().slice(0, 200); if (v) m[el.dataset.map] = v; else delete m[el.dataset.map]; lsSet('sfhl_field_map_v1', JSON.stringify(m)); renderCaseCard(); }; });
   setHomeAddr.onchange = () => { saveHomeAddr(setHomeAddr.value); toast(setHomeAddr.value.trim() ? 'Adresse gespeichert' : 'Adresse entfernt', 'info'); };
   setLang.onchange = () => {
     saveDefaultLang(setLang.value);
-    toast('Snippet-Sprache: ' + (setLang.value==='en'?'English':'Deutsch'), 'info');
+    toast('Snippet-Sprache: ' + setLang.selectedOptions[0].textContent, 'info');
   };
-  wrapCb.onchange = () => { saveWrapOn(wrapCb.checked); toast(wrapCb.checked ? 'Auto-Wrap an' : 'Auto-Wrap aus', 'info'); };
+  wrapCb.onchange = () => { saveWrapOn(wrapCb.checked); toast(wrapCb.checked ? 'Anrede und Signatur an' : 'Anrede und Signatur aus', 'info'); };
   slaBlinkCb.onchange = () => { saveSla('blink', slaBlinkCb.checked); toast(slaBlinkCb.checked ? 'Tab-Blinken an' : 'Tab-Blinken aus', 'info'); };
-  slaSoundCb.onchange = () => { saveSla('sound', slaSoundCb.checked); if(slaSoundCb.checked){try{playBeep();}catch{}} toast(slaSoundCb.checked ? 'Alarm-Ton an' : 'Alarm-Ton aus', 'info'); };
+  slaSoundCb.onchange = () => { saveSla('sound', slaSoundCb.checked); if(slaSoundCb.checked)playBeep(); toast(slaSoundCb.checked ? 'Alarm-Ton an' : 'Alarm-Ton aus', 'info'); };
   slaNotifyCb.onchange = () => {
     if (slaNotifyCb.checked && 'Notification' in window && Notification.permission !== 'granted') {
       Notification.requestPermission().then(p => {
-        if (p !== 'granted') { slaNotifyCb.checked = false; saveSla('notify', false); toast('Benachrichtigung vom Browser blockiert', 'error'); }
+        if (p !== 'granted') { slaNotifyCb.checked = false; saveSla('notify', false); toast('Dein Browser blockiert Benachrichtigungen für Salesforce. Erlauben kannst du sie über das Symbol links in der Adresszeile.', 'warn', 6000); }
         else { saveSla('notify', true); toast('Benachrichtigung an', 'info'); }
       });
       return;
     }
     saveSla('notify', slaNotifyCb.checked); toast(slaNotifyCb.checked ? 'Benachrichtigung an' : 'Benachrichtigung aus', 'info');
   };
-  legendCb.onchange = () => { saveLegendOn(legendCb.checked); if(legendCb.checked){ if(isCaseListPage())highlightRows(false); } else removeLegend(); toast(legendCb.checked ? 'Farb-Legende an' : 'Farb-Legende aus', 'info'); };
+  legendCb.onchange = () => { saveLegendOn(legendCb.checked); if(legendCb.checked){ if(isCaseListPage())highlightRows(); } else removeLegend(); toast(legendCb.checked ? 'Farb-Legende an' : 'Farb-Legende aus', 'info'); };
   selRuleCb.onchange = () => { saveSelRuleOn(selRuleCb.checked); if(!selRuleCb.checked)hideSelButton(); toast(selRuleCb.checked ? 'Regel aus Auswahl an' : 'Regel aus Auswahl aus', 'info'); };
   btnPosSel.onchange = () => { saveBtnPos(btnPosSel.value); updateVis(); const lbl = btnPosSel.value === 'header' ? 'SF-Kopfleiste' : 'schwebend'; toast('Button: '+lbl, 'info'); };
   wrapAnrSel.onchange = () => saveWrapAnrede(wrapAnrSel.value);
@@ -3366,295 +3537,283 @@
 
   // ===== Snippet Trigger Engine =====
   let ddSelectedIdx = -1;
+  let _dismissed = null; // nach Esc bleibt das Dropdown für diese Trigger-Stelle geschlossen
 
-  function closeDropdown() { dropdown.classList.remove('vis'); snipPrev.classList.remove('vis'); ddSelectedIdx = -1; }
+  function closeDropdown() { dropdown.classList.remove('vis'); snipPrev.classList.remove('vis'); clearTimeout(_snipPrevTimer); ddSelectedIdx = -1; }
+  function dismissDropdown() {
+    const ti = dropdown._triggerInfo;
+    _dismissed = ti ? { el: dropdown._el, node: ti.node || null, start: ti.start } : null;
+    closeDropdown();
+  }
+  function selectDdItem(i) {
+    ddSelectedIdx = i;
+    dropdown.querySelectorAll('.sfhl-dd-item').forEach((it, k) => { it.classList.toggle('selected', k === i); it.setAttribute('aria-selected', String(k === i)); if (k === i) it.scrollIntoView({ block: 'nearest' }); });
+  }
 
+  // Cursor-Position in <textarea>/<input> über eine unsichtbare Kopie des Feldes bestimmen
+  function fieldCaretRect(el) {
+    const cs = getComputedStyle(el), r = el.getBoundingClientRect(), m = document.createElement('div');
+    for (const k of ['fontFamily', 'fontSize', 'fontWeight', 'fontStyle', 'letterSpacing', 'lineHeight', 'textTransform', 'textIndent', 'wordSpacing', 'paddingTop', 'paddingRight', 'paddingBottom', 'paddingLeft', 'borderTopWidth', 'borderRightWidth', 'borderBottomWidth', 'borderLeftWidth', 'tabSize']) m.style[k] = cs[k];
+    Object.assign(m.style, { position: 'fixed', visibility: 'hidden', left: '0', top: '0', boxSizing: 'border-box', borderStyle: 'solid', width: el.tagName === 'INPUT' ? 'auto' : (el.clientWidth + parseFloat(cs.borderLeftWidth) + parseFloat(cs.borderRightWidth)) + 'px', whiteSpace: el.tagName === 'INPUT' ? 'pre' : 'pre-wrap', overflowWrap: 'break-word' });
+    m.textContent = el.value.slice(0, el.selectionStart);
+    const mark = document.createElement('span'); mark.textContent = '\u200b'; m.appendChild(mark);
+    document.documentElement.appendChild(m);
+    const a = mark.getBoundingClientRect(), b = m.getBoundingClientRect(); m.remove();
+    const top = r.top + a.top - b.top - el.scrollTop, left = r.left + a.left - b.left - el.scrollLeft;
+    return { top: Math.max(r.top, Math.min(top, r.bottom - 8)), bottom: Math.max(r.top + 8, Math.min(top + a.height, r.bottom)), left: Math.max(r.left, Math.min(left, r.right)) };
+  }
   function getCaretCoords(el) {
     try {
-      if (el.tagName === 'TEXTAREA' || el.tagName === 'INPUT') {
-        const rect = el.getBoundingClientRect();
-        return { top: rect.bottom + 4, left: rect.left + 20 };
-      }
-      // iframe-Offset: Koordinaten aus iframe-Viewport → äußeres Fenster umrechnen
-      let iframeOffset = { top: 0, left: 0 };
-      if (el.ownerDocument !== document) {
-        try {
-          // Das iframe-Element im äußeren DOM finden und seinen Rect holen
-          const iframeEl = el.ownerDocument.defaultView?.frameElement;
-          if (iframeEl) {
-            const fr = iframeEl.getBoundingClientRect();
-            iframeOffset = { top: fr.top, left: fr.left };
-          }
-        } catch {}
-      }
-      const elWin = el.ownerDocument?.defaultView || window;
-      const sel = elWin.getSelection ? elWin.getSelection() : window.getSelection();
-      if (sel && sel.rangeCount) {
-        const r = sel.getRangeAt(0).getClientRects();
-        if (r.length) return {
-          top:  r[0].bottom + iframeOffset.top  + 4,
-          left: r[0].left   + iframeOffset.left
-        };
-      }
-      const rect = el.getBoundingClientRect();
-      return {
-        top:  rect.bottom + iframeOffset.top  + 4,
-        left: rect.left   + iframeOffset.left + 20
-      };
-    } catch { return { top: 200, left: 200 }; }
+      if (el.tagName === 'TEXTAREA' || el.tagName === 'INPUT') return fieldCaretRect(el);
+      let ox = 0, oy = 0;
+      const win = el.ownerDocument.defaultView || window;
+      if (win !== window && win.frameElement) { const fr = win.frameElement.getBoundingClientRect(); ox = fr.left; oy = fr.top; }
+      const sel = win.getSelection();
+      const r = (sel && sel.rangeCount && sel.getRangeAt(0).getClientRects()[0]) || el.getBoundingClientRect();
+      return { top: r.top + oy, bottom: r.bottom + oy, left: r.left + ox };
+    } catch (e) { logErr('Cursor-Position', e); return { top: 180, bottom: 200, left: 200 }; }
   }
 
-  function getTriggerText(el) {
-    const prefix = loadPrefix();
-    if (el.tagName === 'TEXTAREA' || el.tagName === 'INPUT') {
-      const val = el.value, pos = el.selectionStart;
-      const before = val.slice(0, pos);
-      const idx = before.lastIndexOf(prefix);
-      if (idx < 0) return null;
-      const afterPrefix = before.slice(idx + prefix.length);
-      if (/\s/.test(afterPrefix)) return null;
-      return { text: afterPrefix, start: idx, end: pos, type: 'plain' };
-    }
-    // contenteditable / Shadow DOM / SF Email (TinyMCE iframe)
-    // Fuer iframe-Elemente: el.ownerDocument.defaultView.getSelection() noetig,
-    // da window.getSelection() nur die Selektion im aeusseren Fenster zeigt.
-    const elWin = el.ownerDocument?.defaultView || window;
-    const sel = elWin.getSelection ? elWin.getSelection() : window.getSelection();
-    if (!sel || !sel.rangeCount) return null;
-    const range = sel.getRangeAt(0);
-    let node = range.startContainer;
-    if (node.nodeType !== 3) {
-      try {
-        const walker = (node.ownerDocument || document).createTreeWalker(node, NodeFilter.SHOW_TEXT); // FIX #13: richtiger Dokument-Kontext für iframe-Elemente
-        const tn = walker.nextNode();
-        if (!tn) return null;
-        node = tn;
-      } catch { return null; }
-    }
-    const val = node.textContent, pos = range.startOffset;
-    const before = val.slice(0, pos);
-    const idx = before.lastIndexOf(prefix);
+  // Sucht den Trigger im Text vor dem Cursor. Liefert null, wenn dort keiner beginnt.
+  function parseTrigger(before) {
+    const prefix = loadPrefix(), idx = before.lastIndexOf(prefix);
     if (idx < 0) return null;
-    const afterPrefix = before.slice(idx + prefix.length);
-    if (/\s/.test(afterPrefix)) return null;
-    return { text: afterPrefix, start: idx, end: pos, type: 'rich', node };
+    // "//" steht auch in https://, "::" und "!!" in normalem Text: nur am Wortanfang zählen
+    if (prefix !== ';;' && idx > 0 && !/[\s\u200b\ufeff([{"'„>]/.test(before[idx - 1])) return null;
+    const text = before.slice(idx + prefix.length).replace(/\u00a0/g, ' ');
+    if (/\s/.test(text) && !/^(en|de) \S*$/i.test(text)) return null; // Leerzeichen nur nach en/de
+    return { text, start: idx, end: before.length };
+  }
+  function getTriggerText(el) {
+    if (el.tagName === 'TEXTAREA' || el.tagName === 'INPUT') {
+      if (typeof el.selectionStart !== 'number') return null;
+      const t = parseTrigger(el.value.slice(0, el.selectionStart));
+      return t && { ...t, type: 'plain' };
+    }
+    const win = el.ownerDocument?.defaultView || window, sel = win.getSelection();
+    if (!sel || !sel.rangeCount) return null;
+    let { startContainer: node, startOffset: pos } = sel.getRangeAt(0);
+    if (node.nodeType !== 3) { // Cursor zwischen Elementen: Text direkt davor nehmen
+      let n = node.childNodes[pos - 1];
+      while (n && n.nodeType !== 3) n = n.lastChild;
+      if (!n) return null;
+      node = n; pos = n.nodeValue.length;
+    }
+    const t = parseTrigger(node.nodeValue.slice(0, pos));
+    return t && { ...t, type: 'rich', node };
   }
 
-  function insertSnippet(el, triggerInfo, snippet) {
-    // Sprache aus Dropdown oder Default
+  // ===== Rahmen: Anrede + Signatur =====
+  function isEmailEditor(el) {
+    if (el.tagName === 'INPUT') return false;
+    if (el.ownerDocument !== document) return true; // TinyMCE/CKEditor laufen im iframe
+    let n = el, hops = 0;
+    while (n && n !== document.body && hops++ < 60) {
+      if (n.nodeType === 1) {
+        const s = n.tagName + ' ' + (n.getAttribute('class') || '') + ' ' + (n.id || '') + ' ' + (n.getAttribute('aria-label') || '');
+        if (/e-?mail/i.test(s)) return true;
+      }
+      n = n.parentElement || n.getRootNode?.().host || null;
+    }
+    return false;
+  }
+  function wrapAllowed(el) {
+    if (!loadWrapOn() || el.tagName === 'INPUT') return false;
+    return loadWrapScope() === 'all' || isEmailEditor(el);
+  }
+  // Anrede/Signatur in der Sprache des Textes. Fehlt die englische Fassung, wird sie abgeleitet.
+  function frameBody(trigger, lang, isGreeting) {
+    const s = SNIPPETS.find(x => x.trigger === trigger); if (!s) return '';
+    if (lang !== 'en') return s.body;
+    if (s.bodyEn) return s.bodyEn;
+    const en = SNIPPETS.find(x => x.trigger.toLowerCase() === trigger.toLowerCase() + 'en');
+    if (en) return en.bodyEn || en.body;
+    if (isGreeting) return GREET_EN;
+    return s.body.replace(/(mit )?(freundlichen?|vielen?|besten?|herzlichen?) gr(ü|&uuml;)(ß|&szlig;|ss)en?/i, 'Kind regards');
+  }
+  function buildBody(snippet, activeLang, wrap) {
+    let lang = activeLang === 'en' && snippet.bodyEn ? 'en' : 'de';
+    let html = flattenBlocks(sanitizeHtml(lang === 'en' ? snippet.bodyEn : snippet.body));
+    if (/^(dear|hello)\b/i.test(htmlToPlain(html))) lang = 'en'; // z.B. „anredeen“: englischer Text im deutschen Feld
+    if (wrap) {
+      const anr = loadWrapAnrede(), sig = loadWrapSignatur(), tr = snippet.trigger.toLowerCase();
+      const own = [anr, anr + 'en', sig, sig + 'en'].some(t => t.toLowerCase() === tr);
+      const plain = htmlToPlain(html);
+      const hasGreet = /^(guten (tag|morgen|abend)|hallo|sehr geehrte|liebe[r]? |dear |hello|hi )/i.test(plain);
+      const hasSig = /(freundliche[n]? grüße|beste[n]? grüße|viele[n]? grüße|(kind|best) regards)/i.test(plain);
+      const f = (t, g) => flattenBlocks(sanitizeHtml(frameBody(t, lang, g)));
+      if (!own && !hasGreet) { const a = f(anr, true); if (a) html = a + '<br><br>' + html; }
+      if (!own && !hasSig) { const s = f(sig, false); if (s) html = html + '<br><br>' + s; }
+    }
+    return { html, lang };
+  }
+
+  // ===== Einfügen =====
+  // Steht der Trigger-Text noch unverändert da? (nach Dialog oder Wartezeit)
+  function triggerStillThere(el, ti) {
+    const typed = loadPrefix() + ti.text;
+    const cur = ti.type === 'plain' ? el.value : (ti.node.isConnected ? ti.node.nodeValue : '');
+    return el.isConnected && cur.slice(ti.start, ti.end).replace(/\u00a0/g, ' ') === typed;
+  }
+  const NEEDS_CONTACT = /\{(anrede|nachname|kontakt|telefon|mobil)\}|\{!Contact\./i;
+  async function insertSnippet(el, ti, snippet, noWrap = false) {
     const activeLang = dropdown._activeLang || loadDefaultLang();
-    const bodyToInsert = (activeLang === 'en' && snippet.bodyEn) ? snippet.bodyEn : snippet.body;
-
-    // Auto-Wrap: Anrede + Body + Signatur (wenn aktiviert und Snippet nicht selbst Anrede/Sig ist)
-    let fullBody = bodyToInsert;
-    const wrapOn = loadWrapOn();
-    const wrapAnr = loadWrapAnrede();
-    const wrapSig = loadWrapSignatur();
-    const isAnrede = snippet.trigger === wrapAnr;
-    const isSignatur = snippet.trigger === wrapSig;
-    if (wrapOn && !isAnrede && !isSignatur) {
-      const anrSnip = SNIPPETS.find(s => s.trigger === wrapAnr);
-      const sigSnip = SNIPPETS.find(s => s.trigger === wrapSig);
-      const anrBody = anrSnip ? ((activeLang === 'en' && anrSnip.bodyEn) ? anrSnip.bodyEn : anrSnip.body) : '';
-      const sigBody = sigSnip ? ((activeLang === 'en' && sigSnip.bodyEn) ? sigSnip.bodyEn : sigSnip.body) : '';
-      if (anrBody) fullBody = anrBody + '<br><br>' + fullBody;
-      if (sigBody) fullBody = fullBody + '<br><br>' + sigBody;
+    const { html, lang } = buildBody(snippet, activeLang, !noWrap && wrapAllowed(el));
+    closeDropdown();
+    const inputs = new Map(), asked = collectInputs(html);
+    if (asked.length) {
+      const res = await dlg({
+        title: snippet.label || snippet.trigger,
+        fields: asked.map(a => a.options ? { key: a.key, label: a.label, type: 'select', options: a.options, value: a.options[0] } : { key: a.key, label: a.label }),
+        buttons: [{ label: 'Einfügen', value: 'ok', primary: true }],
+      });
+      if (!res) { _dismissed = { el, node: ti.node || null, start: ti.start }; el.focus(); return; } // Abbruch: nichts einfügen
+      for (const a of asked) inputs.set(a.key, res.values[a.key]);
     }
-
-    finishInsert(el, triggerInfo, snippet, fullBody);
+    // Kontakt gerade erst geöffnet? Kurz auf die richtigen Daten warten statt alte zu nehmen.
+    if (NEEDS_CONTACT.test(html) && !_contactApiDisabled && !currentContact()) {
+      await Promise.race([prefetchContactApi(), new Promise(r => setTimeout(r, 2500))]);
+    }
+    if (!triggerStillThere(el, ti)) { toast('Text hat sich geändert, nichts eingefügt. Bitte Kürzel neu tippen.', 'info'); return; }
+    const meta = { lang, inputs, empty: new Set() };
+    const resolved = resolvePlaceholders(resolveLinks(html), meta);
+    if (ti.type === 'plain') insertPlain(el, ti, resolved); else insertRich(el, ti, resolved);
+    if (meta.empty.size) toast('Kein Kontakt gefunden. Bitte die Anrede prüfen.', 'warn', 5000);
+    else if (activeLang === 'en' && !snippet.bodyEn && lang === 'de' && !/en$/i.test(snippet.trigger)) toast('Keine englische Fassung hinterlegt, deutscher Text eingefügt.', 'info', 4000);
   }
 
+  function insertPlain(el, ti, html) {
+    let text = htmlToText(html);
+    if (el.tagName === 'INPUT') text = text.replace(/\s*\n\s*/g, ' ');
+    const cur = text.indexOf('{|}');
+    text = text.replaceAll('{|}', '');
+    el.focus();
+    const value = el.value.slice(0, ti.start) + text + el.value.slice(ti.end);
+    // setRangeText + input-Event: LWC/Aura übernehmen den Wert, ohne dass der Setter umgangen wird
+    el.setRangeText(text, ti.start, ti.end, 'end');
+    if (el.value !== value) el.value = value;
+    const pos = Math.min(ti.start + (cur >= 0 ? cur : text.length), el.value.length);
+    el.setSelectionRange(pos, pos);
+    el.dispatchEvent(new InputEvent('input', { bubbles: true, composed: true, inputType: 'insertText' }));
+    el.dispatchEvent(new Event('change', { bubbles: true }));
+  }
 
-  function finishInsert(el, triggerInfo, snippet, fullBody) {
-    saveSnippets();
-
-    const insMeta = {}; // Feature 1 (v4.4.0): sammelt leer aufgelöste Pflicht-Platzhalter
-    const resolved = resolvePlaceholders(fullBody, insMeta);
-    const cursorMarker = '{|}';
-    const hasCursor = resolved.includes(cursorMarker);
-    const prefix = loadPrefix();
-
-    if (triggerInfo.type === 'plain') {
-      const val = el.value;
-      const before = val.slice(0, triggerInfo.start);
-      const after = val.slice(triggerInfo.end);
-      let insertText = resolveLinks(resolved, false).replace(cursorMarker, '');
-      el.value = before + insertText + after;
-      // Set cursor
-      const cursorPos = hasCursor ? before.length + resolveLinks(resolved, false).indexOf(cursorMarker) : before.length + insertText.length;
-      el.selectionStart = el.selectionEnd = Math.min(cursorPos, el.value.length);
-      try { el.dispatchEvent(new InputEvent('input', { bubbles: true, cancelable: true })); } catch(e) {}
-      try { el.dispatchEvent(new Event('change', { bubbles: true })); } catch(e) {}
-    } else {
-      // contenteditable / Shadow DOM / SF Email-Composer
-      el.focus();
-      // Selektion setzen — iframe braucht el.ownerDocument.defaultView.getSelection()
-      try {
-        const elWin = el.ownerDocument?.defaultView || window;
-        let sel = elWin.getSelection ? elWin.getSelection() : window.getSelection();
-        if (sel) {
-          const range = (el.ownerDocument || document).createRange();
-          range.setStart(triggerInfo.node, triggerInfo.start);
-          range.setEnd(triggerInfo.node, triggerInfo.end);
-          sel.removeAllRanges();
-          sel.addRange(range);
-        }
-      } catch(e) {}
-      // execCommand auf dem richtigen Dokument
-      const execDoc = el.ownerDocument || document;
-      const inIframe = el.ownerDocument !== document;
-
-      // Hilfsfunktion: Text mit Zeilenumbrüchen via insertText + insertLineBreak einfügen
-      function insertLinesInto(lines) {
-        try { execDoc.execCommand('insertText', false, lines[0] || ''); } catch {}
-        for (let i = 1; i < lines.length; i++) {
-          try { execDoc.execCommand('insertLineBreak'); } catch {
-            try { execDoc.execCommand('insertParagraph'); } catch {}
+  const CURSOR = '\uE000'; // privates Zeichen als Cursor-Marke, wird nach dem Einfügen entfernt
+  function insertRich(el, ti, html) {
+    const doc = el.ownerDocument, win = doc.defaultView || window, inIframe = doc !== document;
+    const exec = (cmd, v = null) => { try { return doc.execCommand(cmd, false, v); } catch (e) { logErr('execCommand ' + cmd, e); return false; } };
+    html = sanitizeHtml(html);
+    html = flattenBlocks(html, { lists: inIframe }).replace('{|}', CURSOR).replaceAll('{|}', '');
+    el.focus();
+    const sel = win.getSelection(), range = doc.createRange();
+    range.setStart(ti.node, ti.start); range.setEnd(ti.node, ti.end);
+    sel.removeAllRanges(); sel.addRange(range);
+    if (inIframe) exec('insertHTML', html);
+    else {
+      // Aura/LWC übernehmen nur Einzelbefehle zuverlässig: Trigger löschen, dann Stück für Stück einfügen
+      exec('delete');
+      for (const c of ['bold', 'italic', 'underline', 'strikeThrough']) if (doc.queryCommandState(c)) exec(c);
+      const FMT = { B: 'bold', STRONG: 'bold', I: 'italic', EM: 'italic', U: 'underline', S: 'strikeThrough', STRIKE: 'strikeThrough' };
+      const walk = n => {
+        if (n.nodeType === 3) { if (n.nodeValue) exec('insertText', n.nodeValue); return; }
+        if (n.nodeType !== 1) return;
+        if (n.tagName === 'BR') { if (!exec('insertLineBreak')) exec('insertParagraph'); return; }
+        if (n.tagName === 'A') {
+          const txt = n.textContent, href = n.getAttribute('href'); if (!txt) return;
+          exec('insertText', txt);
+          const r = sel.rangeCount && sel.getRangeAt(0);
+          if (href && r && r.endContainer.nodeType === 3 && r.endOffset >= txt.length) {
+            const a = doc.createRange(); a.setStart(r.endContainer, r.endOffset - txt.length); a.setEnd(r.endContainer, r.endOffset);
+            sel.removeAllRanges(); sel.addRange(a); exec('createLink', href); if (sel.rangeCount) sel.collapseToEnd();
           }
-          if (lines[i]) try { execDoc.execCommand('insertText', false, lines[i]); } catch {}
+          return;
         }
-      }
-
-      // FIX #15: if(true) war tote Bedingung — direkt ausführen
-        let html = resolveLinks(resolved, true);
-        html = sanitizeHtml(html.replace(/\n/g, '<br>')).replace(cursorMarker, '');
-        if (inIframe) {
-          // TinyMCE: execCommand insertHTML
-          try { execDoc.execCommand('insertHTML', false, html); } catch {}
-        } else {
-          // Reguläre SF-Felder: Formatierung via execCommand-Sequenz.
-          // Aura akzeptiert bold/italic/insertText/insertLineBreak/createLink korrekt.
-          // Selektion auf Trigger setzen → execCommand('delete') → HTML-Baum via execCmds einfügen.
-          try {
-            const elWin2 = el.ownerDocument.defaultView || window;
-            const sel2 = elWin2.getSelection ? elWin2.getSelection() : window.getSelection();
-            const range2 = el.ownerDocument.createRange();
-            range2.setStart(triggerInfo.node, triggerInfo.start);
-            range2.setEnd(triggerInfo.node, triggerInfo.end);
-            if (sel2) { sel2.removeAllRanges(); sel2.addRange(range2); }
-            execDoc.execCommand('delete'); // Trigger-Text löschen (Aura-konform)
-
-            // HTML-Baum rekursiv via execCommands einfügen
-            const tmpDiv2 = execDoc.createElement('div');
-            tmpDiv2.innerHTML = html;
-            // Sicherstellen: Formatierung ist am Start neutral
-            ['bold','italic','underline','strikeThrough'].forEach(cmd => {
-              try { if (execDoc.queryCommandState(cmd)) execDoc.execCommand(cmd); } catch {}
-            });
-            function walkNode(node) {
-              if (node.nodeType === 3) {
-                if (node.textContent) try { execDoc.execCommand('insertText', false, node.textContent); } catch {}
-                return;
-              }
-              if (node.nodeType !== 1) return;
-              const tag = node.tagName.toLowerCase();
-              if (tag === 'br') {
-                try { execDoc.execCommand('insertLineBreak'); } catch { try { execDoc.execCommand('insertParagraph'); } catch {} }
-                return;
-              }
-              if (tag === 'p' || tag === 'div') {
-                Array.from(node.childNodes).forEach(walkNode);
-                if (node.nextSibling) try { execDoc.execCommand('insertLineBreak'); } catch {}
-                return;
-              }
-              if (tag === 'li') {
-                try { execDoc.execCommand('insertText', false, '\u2022 '); } catch {}
-                Array.from(node.childNodes).forEach(walkNode);
-                if (node.nextSibling) try { execDoc.execCommand('insertLineBreak'); } catch {}
-                return;
-              }
-              if (tag === 'a') {
-                const href = node.getAttribute('href');
-                const txt = node.textContent;
-                if (!txt) return;
-                const s3 = sel2 || (elWin2.getSelection ? elWin2.getSelection() : null);
-                try { execDoc.execCommand('insertText', false, txt); } catch {}
-                if (href && s3 && s3.rangeCount > 0) {
-                  try {
-                    const r3 = s3.getRangeAt(0);
-                    const r4 = execDoc.createRange();
-                    r4.setStart(r3.endContainer, Math.max(0, r3.endOffset - txt.length));
-                    r4.setEnd(r3.endContainer, r3.endOffset);
-                    s3.removeAllRanges(); s3.addRange(r4);
-                    execDoc.execCommand('createLink', false, href);
-                    if (s3.rangeCount > 0) s3.collapseToEnd();
-                  } catch {}
-                }
-                return;
-              }
-              const fmtMap = { b:'bold', strong:'bold', i:'italic', em:'italic', u:'underline', s:'strikeThrough', strike:'strikeThrough' };
-              const cmd = fmtMap[tag];
-              if (cmd) {
-                const was = execDoc.queryCommandState(cmd);
-                if (!was) try { execDoc.execCommand(cmd); } catch {}
-                Array.from(node.childNodes).forEach(walkNode);
-                if (!was) try { execDoc.execCommand(cmd); } catch {}
-              } else {
-                Array.from(node.childNodes).forEach(walkNode);
-              }
-            }
-            Array.from(tmpDiv2.childNodes).forEach(walkNode);
-          } catch {
-            const plain = htmlToPlain(html);
-            insertLinesInto(plain.split('\n'));
-          }
-        }
-      }
-    // Feature 1 (v4.4.0): Warnung, wenn Anrede/Nachname/Kontakt leer aufgelöst wurden
-    if (insMeta.empty && insMeta.empty.length) {
-      const fields = insMeta.empty.map(t).join(', ');
-      console.warn('[SFHL] Platzhalter nicht aufgelöst:', fields);
+        const cmd = FMT[n.tagName], was = cmd && doc.queryCommandState(cmd);
+        if (cmd && !was) exec(cmd);
+        n.childNodes.forEach(walk);
+        if (cmd && !was) exec(cmd);
+      };
+      const tmp = doc.createElement('div'); tmp.innerHTML = html;
+      [...tmp.childNodes].forEach(walk);
     }
-    closeDropdown(); // FIX #15: orphaned } from if(true) removed
+    if (html.includes(CURSOR)) {
+      const tw = doc.createTreeWalker(el, NodeFilter.SHOW_TEXT);
+      let n; while ((n = tw.nextNode())) {
+        const i = n.nodeValue.indexOf(CURSOR); if (i < 0) continue;
+        const r = doc.createRange(); r.setStart(n, i); r.setEnd(n, i + 1);
+        sel.removeAllRanges(); sel.addRange(r); exec('delete');
+        break;
+      }
+    }
+  }
+
+  // Tippfehler-Suche: greift nur, wenn die genaue Suche nichts findet (Levenshtein mit Schranke).
+  function boundedLev(a, b, max) {
+    if (Math.abs(a.length - b.length) > max) return max + 1;
+    let prev = Array.from({ length: b.length + 1 }, (_, j) => j);
+    for (let i = 1; i <= a.length; i++) {
+      const cur = [i]; let min = i;
+      for (let j = 1; j <= b.length; j++) {
+        cur[j] = Math.min(prev[j] + 1, cur[j - 1] + 1, prev[j - 1] + (a[i - 1] === b[j - 1] ? 0 : 1));
+        if (cur[j] < min) min = cur[j];
+      }
+      if (min > max) return max + 1;
+      prev = cur;
+    }
+    return prev[b.length];
+  }
+  function fuzzyScore(q, s) {
+    const max = q.length <= 3 ? 1 : 2;
+    let best = 0;
+    for (const [raw, weight] of [[s.trigger, 1], [s.label, .7], [s.category, .5]]) {
+      for (const tok of norm(raw).split(/[\s\-_/]+/)) for (const len of [q.length, q.length + 1]) {
+        const piece = tok.slice(0, len); if (piece.length < 2) continue;
+        const d = boundedLev(q, piece, max);
+        if (d <= max && d < q.length - 1) best = Math.max(best, (1 - d / (q.length + 1)) * weight);
+      }
+    }
+    return best;
+  }
+
+  function findSnippets(query, forceLang) {
+    const pool = SNIPPETS.filter(s => !(forceLang === 'en' && !s.bodyEn));
+    const rank = s => { const t = s.trigger.toLowerCase(); return t === query ? 0 : t.startsWith(query) ? 1 : t.includes(query) ? 2 : 3; };
+    const hits = pool.filter(s => rank(s) < 3 || norm(s.label).includes(query) || norm(s.category).includes(query))
+      .sort((a, b) => (query && (rank(a) === 0) !== (rank(b) === 0) ? rank(a) - rank(b) : 0) || b.favorite - a.favorite || (query ? rank(a) - rank(b) : 0) || a.trigger.localeCompare(b.trigger, 'de'));
+    if (hits.length || query.length < 2) return { matches: hits, fuzzy: false };
+    const f = pool.map(s => ({ s, n: fuzzyScore(query, s) })).filter(x => x.n > 0).sort((a, b) => b.n - a.n).slice(0, 8).map(x => x.s);
+    return { matches: f, fuzzy: true };
   }
 
   function showDropdown(el, triggerInfo) {
-    let query = triggerInfo.text.toLowerCase();
-    // "en " als Sprach-Switch: zeigt nur Snippets mit EN-Variante, nutzt EN-Body
-    let forceLang = null;
-    if (query === 'en' || query.startsWith('en ') || query.startsWith('en:')) {
-      forceLang = 'en';
-      query = query.replace(/^en[\s:]*/, '');
-    } else if (query === 'de' || query.startsWith('de ') || query.startsWith('de:')) {
-      forceLang = 'de';
-      query = query.replace(/^de[\s:]*/, '');
-    }
+    let query = triggerInfo.text.toLowerCase(), forceLang = null;
+    const lm = query.match(/^(en|de)(?:[ :]\s*|$)/); // ";;en gruss" oder ";;en:gruss"
+    if (lm) { forceLang = lm[1]; query = query.slice(lm[0].length); }
     const activeLang = forceLang || loadDefaultLang();
-    const matches = SNIPPETS
-      .filter(s => {
-        // Im EN-Modus nur Snippets mit EN-Variante
-        if (forceLang === 'en' && !s.bodyEn) return false;
-        return s.trigger.toLowerCase().startsWith(query) || s.label.toLowerCase().includes(query) || norm(s.category).includes(query);
-      })
-      .slice().sort((a, b) => {
-        if (b.favorite !== a.favorite) return (b.favorite ? 1 : 0) - (a.favorite ? 1 : 0);
-        return a.trigger.localeCompare(b.trigger, 'de');
-      });
+    const { matches, fuzzy } = findSnippets(query, forceLang);
     if (matches.length === 0) { closeDropdown(); return; }
 
-    const prefix = loadPrefix();
+    const prefix = loadPrefix(), wrap = wrapAllowed(el);
     dropdown.innerHTML = matches.map((s, i) => {
-      const bodyToShow = (activeLang === 'en' && s.bodyEn) ? s.bodyEn : s.body;
-      const preview = htmlToPlain(bodyToShow).replace(/\n/g,' ').slice(0,70);
-      const favBadge = s.favorite ? '<span style="color:#f59e0b;margin-left:2px">\u2605</span>' : '';
-      const safeLang = escH((['de','en'].includes(activeLang) ? activeLang : 'de').toUpperCase());
-      const langBadge = s.bodyEn ? `<span style="font-size:9px;background:${activeLang==='en'?'#dbeafe':'#f3f4f6'};color:${activeLang==='en'?'#1d4ed8':'#6b7280'};padding:0 4px;border-radius:3px;margin-left:4px">${safeLang}</span>` : '';
-      return `<div class="sfhl-dd-item${i===0?' selected':''}" data-snip-id="${s.id}"><div class="sfhl-dd-item-top"><span class="sfhl-dd-trigger">${escH(prefix+s.trigger)}</span><span class="sfhl-dd-label">${escH(s.label)}${favBadge}${langBadge}</span><span class="sfhl-dd-cat">${escH(s.category)}</span></div><div class="sfhl-dd-preview">${escH(preview)}${preview.length>=70?'\u2026':''}</div></div>`;
-    }).join('') + `<div class="sfhl-dd-hint"><span>${loadWrapOn()?'<span style="color:#10b981;font-weight:600">\u2713 Anrede+Signatur</span> \u2022 ':''}Enter = einf\u00fcgen \u2022 \u2191\u2193 = navigieren \u2022 Esc = schlie\u00dfen</span></div>`;
+      const en = activeLang === 'en' && s.bodyEn;
+      const preview = htmlToPlain(en ? s.bodyEn : s.body).replace(/\n/g,' ').slice(0,70);
+      const lang = s.bodyEn ? `<span class="sfhl-dd-lang">${en ? 'EN' : 'DE'}</span>` : '';
+      return `<div class="sfhl-dd-item" role="option" data-snip-id="${escH(s.id)}"><div class="sfhl-dd-item-top">${i < 9 ? `<span class="sfhl-dd-num" title="Alt+${i + 1}">${i + 1}</span>` : ''}<span class="sfhl-dd-trigger">${escH(prefix+s.trigger)}</span><span class="sfhl-dd-label">${escH(s.label)}${s.favorite ? ' <span class="sfhl-dd-fav">★</span>' : ''}</span>${lang}<span class="sfhl-dd-cat">${escH(s.category)}</span></div><div class="sfhl-dd-preview">${escH(preview)}${preview.length>=70?'…':''}</div></div>`;
+    }).join('') + `<div class="sfhl-dd-hint">${fuzzy ? '<b>Ähnliche Treffer</b> · ' : ''}Enter einfügen · Alt+1–9 direkt · Esc schließen${wrap ? '<br>✓ Mit Anrede und Signatur, Umschalt+Enter ohne' : ''}</div>`;
 
-    const pos = getCaretCoords(el);
-    let top = pos.top, left = pos.left;
-    if (top + 250 > window.innerHeight) top = pos.top - 260;
-    if (left + 300 > window.innerWidth) left = window.innerWidth - 310;
-    dropdown.style.top = top + 'px';
-    dropdown.style.left = left + 'px';
     dropdown.classList.add('vis');
-    ddSelectedIdx = 0;
+    const pos = getCaretCoords(el), h = dropdown.offsetHeight, w = dropdown.offsetWidth;
+    const top = pos.bottom + 4 + h > window.innerHeight && pos.top - h - 4 >= 0 ? pos.top - h - 4 : Math.min(pos.bottom + 4, Math.max(4, window.innerHeight - h - 4));
+    dropdown.style.top = top + 'px';
+    dropdown.style.left = Math.max(4, Math.min(pos.left, window.innerWidth - w - 8)) + 'px';
+    dropdown.scrollTop = 0;
 
     dropdown._matches = matches;
     dropdown._el = el;
     dropdown._triggerInfo = triggerInfo;
     dropdown._activeLang = activeLang;
+    dropdown._mouse = null;
+    selectDdItem(0);
   }
 
   // Dropdown darf Editor-Fokus NICHT stehlen (sonst schlägt insertSnippet fehl)
@@ -3664,7 +3823,14 @@
   dropdown.addEventListener('click', e => {
     const item = e.target.closest('.sfhl-dd-item'); if (!item) return;
     const snip = SNIPPETS.find(s => s.id === item.dataset.snipId);
-    if (snip && dropdown._el && dropdown._triggerInfo) insertSnippet(dropdown._el, dropdown._triggerInfo, snip);
+    if (snip && dropdown._el && dropdown._triggerInfo) insertSnippet(dropdown._el, dropdown._triggerInfo, snip, e.shiftKey);
+  });
+  // Maus und Tastatur teilen sich eine Auswahl. Nur echte Bewegung zählt, nicht das Aufklappen unter dem Zeiger.
+  dropdown.addEventListener('mousemove', e => {
+    const at = e.clientX + ',' + e.clientY, moved = dropdown._mouse !== null && dropdown._mouse !== at;
+    dropdown._mouse = at; if (!moved) return;
+    const i = [...dropdown.querySelectorAll('.sfhl-dd-item')].indexOf(e.target.closest('.sfhl-dd-item'));
+    if (i >= 0 && i !== ddSelectedIdx) selectDdItem(i);
   });
 
   // Snippet-Vorschau beim Hover
@@ -3675,7 +3841,7 @@
     if (!snip) return;
     const lang = dropdown._activeLang || 'de';
     const body = (lang === 'en' && snip.bodyEn) ? snip.bodyEn : snip.body;
-    snipPrev.innerHTML = `<div class="sfhl-snip-prev-lbl">${escH(snip.label)}</div><div class="sfhl-snip-prev-body">${sanitizeHtml(body)}</div>`;
+    snipPrev.innerHTML = `<div class="sfhl-snip-prev-lbl">${escH(snip.label)}</div><div class="sfhl-snip-prev-body">${flattenBlocks(sanitizeHtml(body))}</div>`;
     const ddRect = dropdown.getBoundingClientRect();
     const prevW = 280;
     let left = ddRect.left - prevW - 8;
@@ -3715,10 +3881,13 @@
 
   // checkTrigger erhält das ELEMENT (nicht das Event) — composedPath ist da schon ausgewertet
   const checkTrigger = debounce((el) => {
-    if (!el) return;
+    if (!el || el.closest?.(TOOL_UI)) return;
     if (!loadSnipOn()) { closeDropdown(); return; }
     const info = getTriggerText(el);
-if (info) { showDropdown(el, info); } else { closeDropdown(); }
+    if (!info) { _dismissed = null; closeDropdown(); return; }
+    if (_dismissed && _dismissed.el === el && _dismissed.node === (info.node || null) && _dismissed.start === info.start) return;
+    _dismissed = null;
+    showDropdown(el, info);
   }, 150);
 
   // Hilfsfunktion: editable Element aus InputEvent (synchron, ohne composedPath-Problem)
@@ -3743,17 +3912,22 @@ if (info) { showDropdown(el, info); } else { closeDropdown(); }
 
   // Keyboard-Handler — muss auch in iframe-Dokumenten registriert werden
   function onKeydownEvent(e) {
-    if (!dropdown.classList.contains('vis') || !dropdown._matches) return;
-    const items = dropdown.querySelectorAll('.sfhl-dd-item');
-    if (e.key === 'ArrowDown') { e.preventDefault(); ddSelectedIdx = Math.min(ddSelectedIdx + 1, items.length - 1); items.forEach((it,i) => it.classList.toggle('selected', i === ddSelectedIdx)); }
-    else if (e.key === 'ArrowUp') { e.preventDefault(); ddSelectedIdx = Math.max(ddSelectedIdx - 1, 0); items.forEach((it,i) => it.classList.toggle('selected', i === ddSelectedIdx)); }
-    else if (e.key === 'Enter' || e.key === 'Tab') {
-      if (ddSelectedIdx >= 0 && ddSelectedIdx < dropdown._matches.length) {
-        e.preventDefault(); e.stopPropagation(); e.stopImmediatePropagation();
-        insertSnippet(dropdown._el, dropdown._triggerInfo, dropdown._matches[ddSelectedIdx]);
-      }
+    if (!dropdown.classList.contains('vis') || !dropdown._matches || e.isComposing) return;
+    const stop = () => { e.preventDefault(); e.stopPropagation(); e.stopImmediatePropagation(); };
+    const n = dropdown._matches.length;
+    // Alt+1…9 fügt direkt ein. e.code, weil Alt je nach Tastatur Sonderzeichen als e.key liefert.
+    const num = e.altKey && !e.ctrlKey && !e.metaKey && /^(?:Digit|Numpad)([1-9])$/.exec(e.code || '');
+    if (num) {
+      if (+num[1] <= n) { stop(); insertSnippet(dropdown._el, dropdown._triggerInfo, dropdown._matches[num[1] - 1], e.shiftKey); }
+      return;
     }
-    else if (e.key === 'Escape') { closeDropdown(); }
+    if (e.key === 'ArrowDown') { stop(); selectDdItem((ddSelectedIdx + 1) % n); }
+    else if (e.key === 'ArrowUp') { stop(); selectDdItem((ddSelectedIdx - 1 + n) % n); }
+    else if (e.key === 'Enter' || (e.key === 'Tab' && !e.shiftKey)) {
+      const snip = dropdown._matches[ddSelectedIdx];
+      if (snip) { stop(); insertSnippet(dropdown._el, dropdown._triggerInfo, snip, e.shiftKey); }
+    }
+    else if (e.key === 'Escape') { stop(); dismissDropdown(); }
   }
 
   document.addEventListener('input',   onInputEvent,   true);
@@ -3768,13 +3942,13 @@ if (info) { showDropdown(el, info); } else { closeDropdown(); }
   // ===== iframe-Support für SF Email-Composer (TinyMCE) =====
   // TinyMCE wird innerhalb eines Shadow DOM erstellt → querySelectorAll + MutationObserver
   // durchdringen Shadow Roots NICHT. Lösung: rekursives Scanning + TinyMCE-API-Zugriff.
-  const attachedIframeDocs = new WeakSet();
+  const attachedIframeDocs = new WeakSet(); let _attachedDocs = 0;
 
   function doAttachToDoc(doc, label) {
     if (!doc || attachedIframeDocs.has(doc) || doc === document) return false;
     try {
       if (!doc.body) return false; // noch nicht bereit
-      attachedIframeDocs.add(doc);
+      attachedIframeDocs.add(doc); _attachedDocs++;
       // input Event
       doc.addEventListener('input', (e) => {
         const path = (e.composedPath ? e.composedPath() : null) || [e.target];
@@ -3955,91 +4129,116 @@ if (info) { showDropdown(el, info); } else { closeDropdown(); }
   _iframeObserver.observe(document.documentElement, { childList: true, subtree: true });
   // TinyMCE + generelle Editor-Erkennung (Polling als Fallback)
   // ===== Highlighting =====
-  const ROW_STRATEGIES = [
-    {name:'css:lst-common',type:'css',sel:'lst-common-list-internal table tbody tr'},
-    {name:'css:lst-manager',type:'css',sel:'lst-list-view-manager table tbody tr'},
-    {name:'css:object-home',type:'css',sel:'lst-object-home table tbody tr'},
-    {name:'xpath:short',type:'xpath',sel:'//lst-list-view-manager//table//tbody//tr'},
-    {name:'xpath:fallback',type:'xpath',sel:'//lst-list-view-manager//div//tr | //lst-list-view-manager//tr'},
+  const ROW_SELECTORS = [
+    'lst-common-list-internal table tbody tr',
+    'lst-list-view-manager table tbody tr',
+    'lst-object-home table tbody tr',
+    'lst-list-view-manager tr',
   ];
-  // FIX #17: Bekannte funktionierende Strategie cachen — vermeidet wiederholtes Probieren aller Strategien
-  let _lrs = '', _cachedRowStrategy = null;
-  function _tryRowStrategy(s) {
-    let rows;
-    if(s.type==='css'){rows=Array.from(document.querySelectorAll(s.sel));}else{const snap=document.evaluate(s.sel,document,null,XPathResult.ORDERED_NODE_SNAPSHOT_TYPE,null);rows=[];for(let i=0;i<snap.snapshotLength;i++)rows.push(snap.snapshotItem(i));}
-    return rows.filter(tr => tr.querySelector('td'));
-  }
+  let _rowSelector = ''; // zuletzt erfolgreicher Selektor, wird zuerst probiert
   function getRows() {
-    if (_cachedRowStrategy) {
-      try { const rows = _tryRowStrategy(_cachedRowStrategy); if(rows.length>0){_lrs=_cachedRowStrategy.name;return rows;} } catch {}
-      _cachedRowStrategy = null;
-    }
-    for (const s of ROW_STRATEGIES) {
-      try { const rows = _tryRowStrategy(s); if(rows.length>0){_lrs=s.name;_cachedRowStrategy=s;return rows;} } catch {}
+    for (const sel of [_rowSelector, ...ROW_SELECTORS]) {
+      if (!sel) continue;
+      const tables = new Map(); // Listen in versteckten Konsolen-Tabs zählen nicht
+      const rows = Array.from(document.querySelectorAll(sel)).filter(tr => {
+        const t = tr.closest('table') || tr;
+        if (!tables.has(t)) tables.set(t, t.getClientRects().length > 0);
+        return tables.get(t) && tr.querySelector('td');
+      });
+      if (rows.length) { _rowSelector = sel; return rows; }
     }
     return [];
   }
-  const REFRESH_STRATEGIES = [
-    {name:'css:title',type:'cf',sel:'lst-list-view-manager-button-bar lightning-button-icon button',filter:b=>/refresh|aktualisieren/i.test(b.title||b.getAttribute('aria-label')||'')},
-    {name:'css:header',type:'cf',sel:'lst-list-view-manager-header lightning-button-icon button',filter:b=>/refresh|aktualisieren/i.test(b.title||b.getAttribute('aria-label')||'')},
-    {name:'css:first',type:'css',sel:'lst-list-view-manager-button-bar lightning-button-icon:first-of-type button'},
-    {name:'xpath:short',type:'xpath',sel:'//lst-list-view-manager-button-bar//lightning-button-icon//button'},
-  ];
-  // QF4: Strategie-Cache wie bei getRows (FIX #17) — getRefreshButton läuft im Countdown
-  // jede Sekunde; ohne Cache werden jedes Mal alle Strategien durchprobiert.
-  let _lrfs = '', _cachedRefreshStrategy = null;
-  function _tryRefreshStrategy(s) {
-    if (s.type === 'css') return document.querySelector(s.sel);
-    if (s.type === 'cf')  return Array.from(document.querySelectorAll(s.sel)).find(s.filter) || null;
-    return document.evaluate(s.sel, document, null, XPathResult.FIRST_ORDERED_NODE_TYPE, null).singleNodeValue;
-  }
+  // Nur ein Knopf, der wirklich „Aktualisieren" heißt. Lieber keiner als der falsche.
+  const REFRESH_SELECTORS = ['lst-list-view-manager-button-bar button', 'lst-list-view-manager-header button', 'lst-list-view-manager button'];
   function getRefreshButton() {
-    if (_cachedRefreshStrategy) {
-      try { const r = _tryRefreshStrategy(_cachedRefreshStrategy); if (r) { _lrfs = _cachedRefreshStrategy.name; return r; } } catch {}
-      _cachedRefreshStrategy = null;
-    }
-    for (const s of REFRESH_STRATEGIES) {
-      try { const r = _tryRefreshStrategy(s); if (r) { _lrfs = s.name; _cachedRefreshStrategy = s; return r; } } catch {}
+    for (const sel of REFRESH_SELECTORS) for (const b of document.querySelectorAll(sel)) {
+      const name = b.title || b.getAttribute('aria-label') || b.textContent || '';
+      if (/refresh|aktualisieren/i.test(name) && !/chart|diagramm/i.test(name) && b.getClientRects().length) return b;
     }
     return null;
   }
-  // ===== Advanced Rule Matching (UND/NICHT/Regex) =====
-  // FIX #8: Regex-Cache auf 200 Einträge begrenzt — verhindert unbegrenztes Speicherwachstum
-  const _regexCache = new Map();
-  const _REGEX_CACHE_MAX = 200;
-  function _condHits(lowTxt, cond) {
-    const rxMatch = cond.match(/^\/(.+)\/([gimsuy]*)$/);
-    if (rxMatch) {
-      const key = rxMatch[1] + '/' + rxMatch[2];
-      if (!_regexCache.has(key)) {
-        if (_regexCache.size >= _REGEX_CACHE_MAX) _regexCache.delete(_regexCache.keys().next().value); // FIX #8: LRU eviction
-        try { _regexCache.set(key, new RegExp(rxMatch[1], rxMatch[2])); }
-        catch { _regexCache.set(key, null); }
-      }
-      const rx = _regexCache.get(key);
-      return rx ? rx.test(lowTxt) : lowTxt.includes(norm(cond));
-    }
-    return lowTxt.includes(norm(cond));
+  function currentView() {
+    try { return new URL(location.href).searchParams.get('filterName') || ''; } catch { return ''; }
   }
-  function matchesSingleCondition(lowTxt, cond, cols) {
+  function currentViewLabel() {
+    const el = document.querySelector('lst-list-view-manager-header .selectedListView, lst-list-view-manager .slds-page-header__title, lst-list-view-manager h1');
+    return ((el && el.textContent.trim()) || document.title.split('|')[0].trim() || 'diese Ansicht').slice(0, 80);
+  }
+  function ruleInView(r) { return !r.view || (isCaseListView() && r.view === currentView()); }
+
+  // ===== Regeln auswerten: UND, ODER, NICHT, /regex/, Spalte=Wert, Alter > 4h =====
+  const _regexCache = new Map();
+  function _condHits(raw, low, cond) {
+    const rx = cond.match(/^\/(.+)\/([gimsuy]*)$/);
+    if (!rx) return low.includes(norm(cond));
+    if (!_regexCache.has(cond)) {
+      if (_regexCache.size >= 200) _regexCache.delete(_regexCache.keys().next().value);
+      let re = null; // ohne g/y: die merken sich sonst die letzte Fundstelle
+      try { re = new RegExp(rx[1], rx[2].replace(/[gy]/g, '')); } catch { /* ungültig: Textsuche, Hinweis kommt beim Speichern */ }
+      _regexCache.set(cond, re);
+    }
+    const re = _regexCache.get(cond);
+    // Kleingeschriebener Text zählt weiter mit, damit Regeln aus älteren Versionen gleich treffen
+    return re ? re.test(raw) || re.test(low) : low.includes(norm(cond));
+  }
+  function findCol(cols, name) {
+    if (!cols || !name) return null;
+    return cols.find(c => c.name === name) || cols.find(c => c.name.startsWith(name)) || cols.find(c => c.name.includes(name)) || null;
+  }
+  const TIME_COND = /^([^<>=/][^<>=]*?)\s*([<>])\s*(\d+(?:[.,]\d+)?)\s*(min|minuten?|h|std|stunden?|d|t|tage?)\.?$/i;
+  const COL_AGE = /alter|\bage\b|eröffnet|geöffnet|erstellt|created|opened/, COL_DUE = /frist|fällig|\bdue\b|deadline|zieldatum|target|meilenstein|milestone/;
+  const unitMs = u => (/^m/i.test(u) ? 6e4 : /^(h|st|hour)/i.test(u) ? 36e5 : /^(w)/i.test(u) ? 6048e5 : 864e5);
+  // Liest „29.12.2026, 14:05", „12/29/2026, 2:05 PM", „vor 5 Min.", „in 2 Std." oder „3 Tage". Ergebnis: Zeitpunkt.
+  function parseWhen(text, header, due, now) {
+    const s = String(text).replace(/\s+/g, ' ').trim().toLowerCase(); if (!s) return null;
+    const tm = s.match(/(\d{1,2}):(\d{2})(?::\d{2})?\s*(am|pm)?/);
+    const at = (y, m, d) => {
+      let h = tm ? +tm[1] : due ? 23 : 0; const mi = tm ? +tm[2] : due ? 59 : 0;
+      if (tm && tm[3]) h = h % 12 + (tm[3] === 'pm' ? 12 : 0);
+      return new Date(y < 100 ? 2000 + y : y, m - 1, d, h, mi).getTime();
+    };
+    let m = s.match(/(\d{4})-(\d{2})-(\d{2})/); if (m) return at(+m[1], +m[2], +m[3]);
+    m = s.match(/(\d{1,2})\.(\d{1,2})\.(\d{4}|\d{2})(?!\d)/); if (m) return at(+m[3], +m[2], +m[1]);
+    m = s.match(/(\d{1,2})\/(\d{1,2})\/(\d{4}|\d{2})/);
+    if (m) { const us = +m[1] <= 12 && (+m[2] > 12 || /pm|am/.test(s) || !/-(gb|ie|au|nz)/i.test(document.documentElement.lang || navigator.language)); return us ? at(+m[3], +m[1], +m[2]) : at(+m[3], +m[2], +m[1]); }
+    const day = /gestern|yesterday/.test(s) ? -1 : /heute|today/.test(s) ? 0 : /morgen|tomorrow/.test(s) ? 1 : null;
+    if (day !== null) { const d = new Date(now); d.setDate(d.getDate() + day); return at(d.getFullYear(), d.getMonth() + 1, d.getDate()); }
+    let sum = 0, any = false;
+    for (const x of s.matchAll(/(\d+(?:[.,]\d+)?)\s*(minuten?|minutes?|min|m|stunden?|hours?|std|h|tagen?|tage?|days?|d|wochen?|weeks?|w)(?![a-zäöü])/g)) { sum += parseFloat(x[1].replace(',', '.')) * unitMs(x[2]); any = true; }
+    if (!any) { // reine Zahl: Einheit aus der Überschrift, z.B. „Alter (Stunden)"
+      const u = header.match(/stunden|std|hours|\(h\)|tage|days|minuten|minutes/);
+      if (!/^-?\d+([.,]\d+)?$/.test(s) || !u) return null;
+      sum = parseFloat(s.replace(',', '.')) * unitMs(u[0].replace('(', ''));
+    }
+    const future = /^in /.test(s) || (due && !/vor |ago|überfällig|overdue/.test(s));
+    return future ? now + sum : now - sum;
+  }
+  function timeCondition(m, cols) {
+    const name = norm(m[1]).trim(), now = Date.now(), limit = parseFloat(m[3].replace(',', '.')) * unitMs(m[4]);
+    const group = COL_DUE.test(name) ? COL_DUE : COL_AGE.test(name) ? COL_AGE : null, own = findCol(cols, name);
+    for (const c of [own, ...(group ? (cols || []).filter(x => x !== own && group.test(x.name)) : [])]) {
+      if (!c) continue;
+      const due = COL_DUE.test(c.name) || group === COL_DUE, t = parseWhen(c.text, c.name, due, now);
+      if (t === null) continue;
+      const v = due ? t - now : now - t; // Frist: Restzeit (überfällig = negativ). Alter: vergangene Zeit
+      return m[2] === '>' ? v > limit : v < limit;
+    }
+    return false;
+  }
+  function matchesSingleCondition(raw, low, cond, cols) {
     cond = cond.trim();
     if (!cond) return true;
     const isNot = cond.startsWith('!');
     if (isNot) cond = cond.slice(1).trim();
     if (!cond) return true;
     let result;
-    // v4.7.0: "Spalte=Wert" — sucht nur in der Zelle, deren Spaltenüberschrift den Namen
-    // enthält. Ohne Header-Infos (cols=null) zählt die Bedingung als nicht erfüllt,
-    // damit sie nicht überraschend als Volltextsuche nach "spalte=wert" fehlschlägt.
-    const eq = cond.startsWith('/') ? -1 : cond.indexOf('=');
-    if (eq > 0) {
-      const colName = norm(cond.slice(0, eq).trim());
-      const val = cond.slice(eq + 1).trim();
-      const cell = (cols && colName && val) ? cols.find(c => c.name.includes(colName)) : null;
-      result = cell ? _condHits(cell.text, val) : false;
-    } else {
-      result = _condHits(lowTxt, cond);
-    }
+    const eq = cond.startsWith('/') ? -1 : cond.indexOf('='), time = cond.match(TIME_COND);
+    if (time) result = timeCondition(time, cols);
+    else if (eq > 0) { // „Spalte=Wert" sucht nur in dieser Spalte. Fehlt die Spalte, gilt die Bedingung als nicht erfüllt.
+      const val = cond.slice(eq + 1).trim(), cell = val ? findCol(cols, norm(cond.slice(0, eq)).trim()) : null;
+      result = cell ? _condHits(cell.text, norm(cell.text), val) : false;
+    } else result = _condHits(raw, low, cond);
     return isNot ? !result : result;
   }
   // FIX v4.6.4 (Bug 1): "|" innerhalb einer /regex/ darf nicht als ODER-Trenner gedeutet
@@ -4082,42 +4281,116 @@ if (info) { showDropdown(el, info); } else { closeDropdown(); }
   function matchesRule(txt, term, cols) {
     if (!term) return false;
     const low = norm(txt);
-    // OR hat niedrigere Priorität als AND: "A + B | C + D" = "(A AND B) OR (C AND D)"
-    // Trennt bei " | " oder " OR " (case-insensitive); Pipes in /regex/ bleiben erhalten.
-    const orGroups = splitOrGroups(term);
-    return orGroups.some(group => {
-      const andParts = group.split(/\s\+\s/);
-      return andParts.every(part => matchesSingleCondition(low, part, cols));
-    });
+    // „A + B | C + D" bedeutet „(A und B) oder (C und D)"
+    return splitOrGroups(term).some(g => g.split(/\s\+\s/).every(part => matchesSingleCondition(txt, low, part, cols)));
   }
-  function bestMatch(txt, cols) { if(!txt)return null;for(const e of RULES){if(e.enabled&&e.term&&matchesRule(txt,e.term,cols))return e;}return null; }
-  // v4.7.0: Spaltennamen pro Tabelle für "Spalte=Wert"-Bedingungen (Header-Cache).
-  // row.cells und thead-th laufen index-parallel (beide enthalten Checkbox-/Nummernspalten).
-  const _headerCache = new WeakMap();
-  function _getHeaderNames(table) {
-    if (_headerCache.has(table)) return _headerCache.get(table);
-    const names = [...table.querySelectorAll('thead th')].map(th =>
-      norm(th.getAttribute('aria-label') || th.getAttribute('title') || th.innerText || th.textContent || '').trim());
-    _headerCache.set(table, names);
-    return names;
+  // Liefert eine Lesefunktion Zeile → { txt, cols }. Spaltennamen werden jedes Mal frisch gelesen,
+  // weil Salesforce die Spalten umsortieren kann.
+  function rowReader(withCols = RULES.some(r => r.enabled && /[=<>]/.test(r.term)) || loadFlag('dupes')) {
+    const heads = new Map(), textOf = c => c.innerText || c.textContent || '';
+    return row => {
+      const cells = Array.from(row.cells || row.querySelectorAll('td,th')), texts = cells.map(textOf);
+      let cols = null;
+      const table = withCols && row.closest('table');
+      if (table) {
+        if (!heads.has(table)) heads.set(table, [...table.querySelectorAll('thead th')].map(th => norm(th.getAttribute('aria-label') || th.getAttribute('title') || textOf(th)).trim()));
+        cols = heads.get(table).map((name, i) => ({ name, text: texts[i] || '', cell: cells[i] })).filter(c => c.name && c.cell);
+        if (!cols.length) cols = null;
+      }
+      return { txt: ' ' + texts.join(' '), cols };
+    };
   }
-  function getRowCols(row) {
-    const table = row.closest('table'); if (!table) return null;
-    const names = _getHeaderNames(table); if (!names.some(n => n)) return null;
-    const cells = row.cells, cols = [];
-    for (let i = 0; i < cells.length && i < names.length; i++) {
-      if (names[i]) cols.push({ name: names[i], text: norm(cells[i].innerText || cells[i].textContent || '') });
+  function setAttr(el, name, val) { if (!el) return; if (val) { if (el.getAttribute(name) !== val) el.setAttribute(name, val); } else if (el.hasAttribute(name)) el.removeAttribute(name); }
+  function tagCell(row) { return row.querySelector('th[scope="row"],th') || row.querySelectorAll('td')[1] || null; }
+  function markRow(row, m) {
+    if (row.dataset.sfhlRule !== m.id || !row.classList.contains('tm-sfhl-mark')) { row.classList.add('tm-sfhl-mark'); row.dataset.sfhlRule = m.id; }
+    if (row.style.getPropertyValue('--sfhl-bg') !== m.color) row.style.setProperty('--sfhl-bg', m.color, 'important');
+    setAttr(tagCell(row), 'data-sfhl-tag', loadFlag('row_tag') ? (m.term.length > 22 ? m.term.slice(0, 21) + '…' : m.term) : '');
+  }
+  function unmarkRow(row) {
+    if (row.dataset.sfhlRule === undefined && !row.classList.contains('tm-sfhl-mark')) return;
+    row.classList.remove('tm-sfhl-mark', 'sfhl-new-match'); row.style.removeProperty('--sfhl-bg'); delete row.dataset.sfhlRule;
+    row.querySelectorAll('[data-sfhl-tag]').forEach(c => c.removeAttribute('data-sfhl-tag'));
+  }
+  function updateHighlightCount() { const n = document.querySelectorAll('.tm-sfhl-mark').length, c = triggerBtn.querySelector('.sfhl-count'); if (c) c.textContent = n > 0 ? `${n} markiert` : ''; }
+
+  // Prüft alle sichtbaren Zeilen: färben, Farbe entfernen, neue Treffer melden.
+  function highlightRows() {
+    if (!isCaseListPage()) return false;
+    const rows = getRows();
+    if (!loadRulesOn()) { document.querySelectorAll('.tm-sfhl-mark').forEach(unmarkRow); markDuplicates([]); updateHighlightCount(); removeLegend(); return rows.length > 0; }
+    const read = rowReader(), active = RULES.filter(r => r.enabled && r.term && ruleInView(r)), data = [];
+    for (const row of rows) {
+      const x = read(row), best = active.find(r => matchesRule(x.txt, r.term, x.cols)) || null;
+      if (best) markRow(row, best); else unmarkRow(row);
+      // Der Alarm gilt auch, wenn eine höher stehende Regel die Farbe bestimmt
+      data.push({ row, cols: x.cols, best, alarms: active.filter(r => r.alarm && (r === best || matchesRule(x.txt, r.term, x.cols))) });
     }
-    return cols.length ? cols : null;
+    markDuplicates(data);
+    trackNew(data, active.filter(r => r.alarm));
+    updateHighlightCount(); ensureLegend(rows);
+    return rows.length > 0;
   }
-  // Spalten nur einlesen, wenn mindestens eine aktive Regel "=" nutzt (spart innerText-Reads)
-  function anyColRule() { return RULES.some(r => r.enabled && r.term && r.term.includes('=')); }
-  function markRow(row,m) { row.classList.add('tm-sfhl-mark'); row.style.setProperty('--sfhl-bg',m.color,'important'); row.dataset.sfhlRule=m.id; }
-  function unmarkRow(row) { row.classList.remove('tm-sfhl-mark','sfhl-new-match'); row.style.removeProperty('--sfhl-bg'); delete row.dataset.sfhlRule; }
-  function updateHighlightCount() { const n=document.querySelectorAll('.tm-sfhl-mark').length;const c=triggerBtn.querySelector('.sfhl-count');if(c)c.textContent=n>0?`${n} markiert`:''; }
-  // innerText wird bevorzugt: SF Locker Service patcht es für Synthetic-Shadow-Traversal.
-  // textContent als Fallback für Umgebungen ohne innerText (z.B. SVG-Knoten).
-  function highlightRows(full=false) { if(!loadRulesOn()){if(full){const rows=getRows();rows.forEach(r=>unmarkRow(r));}updateHighlightCount();removeLegend();return false;} const rows=getRows();if(rows.length===0)return false;const needCols=anyColRule();for(const row of rows){if(full)unmarkRow(row);const cells=row.querySelectorAll('td');let txt='';for(const c of cells)txt+=' '+(c.innerText||c.textContent||'');const m=bestMatch(txt,needCols?getRowCols(row):null);if(m)markRow(row,m);else if(full)unmarkRow(row);}updateHighlightCount();ensureLegend(rows);return true; }
+
+  // Gleiche Firma oder Seriennummer mehrfach in der Liste: kleine Zahl in der Zelle
+  function markDuplicates(data) {
+    const on = loadFlag('dupes'), counts = new Map(), cells = [];
+    if (on) for (const d of data) for (const c of d.cols || []) {
+      const type = /account(?! ?(owner|number|nummer|-?inhaber))|firma|kunde(?!nn)/.test(c.name) ? 'f' : /serien|serial/.test(c.name) ? 's' : '';
+      const v = norm(c.text).replace(/\s+/g, ' ').trim(); if (!type || v.length < 2) continue;
+      counts.set(type + v, (counts.get(type + v) || 0) + 1); cells.push([c.cell, type + v]);
+    }
+    const keep = new Set();
+    for (const [cell, k] of cells) if (counts.get(k) > 1) { keep.add(cell); setAttr(cell, 'data-sfhl-dup', counts.get(k) + '×'); }
+    document.querySelectorAll('[data-sfhl-dup]').forEach(c => { if (!keep.has(c)) c.removeAttribute('data-sfhl-dup'); });
+  }
+
+  // ===== Neue Treffer erkennen (Blinken + Alarm) =====
+  // Zeilen über die Datensatz-ID wiedererkennen. Text nur als Notlösung, weil sich z.B. „vor 5 Min." ändert.
+  function rowKey(r) {
+    const key = r.getAttribute('data-row-key-value'); if (key) return key;
+    let other = '';
+    for (const a of r.querySelectorAll('a[href*="/r/"]')) {
+      const m = (a.getAttribute('href') || '').match(/\/r\/(?:(\w+)\/)?([a-zA-Z0-9]{15,18})(?:\/|$|\?)/); if (!m) continue;
+      if (m[1] === 'Case' || m[2].startsWith('500')) return id15(m[2]);
+      other = other || id15(m[2]);
+    }
+    return other || 'tx:' + [...r.querySelectorAll('td,th')].map(c => c.innerText || c.textContent || '').join('|');
+  }
+  const _views = new Map(); // je Listenansicht: welche Zeilen je Regel schon gemeldet sind
+  let _lastWheel = 0, _settleTimer = 0;
+  document.addEventListener('wheel', () => { _lastWheel = Date.now(); }, { passive: true, capture: true });
+  function trackNew(data, alarmRules) {
+    if (!isCaseListView()) return;
+    const now = Date.now(), id = currentView();
+    let v = _views.get(id);
+    if (!v) _views.set(id, v = { since: now, last: now, settled: false, rows: 0, seen: new Map() });
+    const gap = now - v.last > 90000; v.last = now; // Liste war zwischendurch nicht offen
+    const mgr = document.querySelector('lst-list-view-manager'), spin = mgr && [...mgr.querySelectorAll('lightning-spinner,.slds-spinner')].some(s => s.getClientRects().length);
+    if (!v.settled && (!mgr || spin)) v.since = now;
+    const lazy = now - _lastWheel < 2000; // Nachladen beim Scrollen hängt alte Zeilen unten an
+    const keys = data.map(d => rowKey(d.row)), fresh = [], alarmed = new Map();
+    for (const rule of [null, ...alarmRules]) {
+      const rk = rule ? rule.id + '|' + rule.term : '*'; let seen = v.seen.get(rk); const first = !seen;
+      if (first) v.seen.set(rk, seen = new Map());
+      if (gap) for (const k of seen.keys()) seen.set(k, now);
+      data.forEach((d, i) => {
+        const k = keys[i];
+        if (!(rule ? d.alarms.includes(rule) : d.best)) { seen.delete(k); return; }
+        const t = seen.get(k), isNew = t === undefined || now - t > 180000; // nach 3 Min. Abwesenheit wieder neu
+        seen.set(k, now);
+        if (!isNew || first || !v.settled || (lazy && i >= v.rows)) return;
+        if (rule) alarmed.set(k, rule); else fresh.push(d.row);
+      });
+    }
+    v.rows = data.length;
+    if (!v.settled && mgr && !spin && now - v.since >= 3000) v.settled = true; // auch eine leere Liste ist fertig geladen
+    else if (!v.settled) { clearTimeout(_settleTimer); _settleTimer = setTimeout(highlightRows, 1000); }
+    for (const r of fresh) { r.classList.add('sfhl-new-match'); setTimeout(() => r.classList.remove('sfhl-new-match'), 3000); }
+    if (alarmed.size) fireSlaAlarm(alarmed.size, [...new Set([...alarmed.values()].map(r => r.term))]);
+    if (alarmRules.length && loadRefreshOn() && now - alarmAlive() > 20000) lsSet(LS_ALIVE, String(now));
+  }
+  function alarmAlive() { return Number(localStorage.getItem(LS_ALIVE)) || 0; }
 
   // ===== v4.5.0 #2: Farb-Legende über der Case-Liste =====
   function removeLegend(){ const l=document.querySelector('.sfhl-legend'); if(l)l.remove(); }
@@ -4134,7 +4407,7 @@ if (info) { showDropdown(el, info); } else { closeDropdown(); }
     if(table.previousElementSibling!==leg) table.parentElement.insertBefore(leg, table);
     leg.innerHTML = '<span class="sfhl-legend-ttl">Legende</span>' + items.map(r=>{
       const term = r.term.length>30 ? r.term.slice(0,29)+'…' : r.term;
-      const bell = r.alarm ? '<span class="sfhl-legend-bell" title="SLA-Alarm aktiv">🔔</span>' : '';
+      const bell = r.alarm ? '<span class="sfhl-legend-bell" title="Alarm aktiv">🔔</span>' : '';
       return `<span class="sfhl-legend-chip" title="${escH(r.term)}"><span class="sfhl-legend-sw" style="background:${safeColor(r.color)}"></span>${escH(term)}${bell}<b>${hits.get(r.id)}</b></span>`;
     }).join('');
   }
@@ -4142,7 +4415,7 @@ if (info) { showDropdown(el, info); } else { closeDropdown(); }
   // ===== v4.5.0 #3: Regel aus Auswahl  +  v4.6.0: Geräte-Doku-Lookup =====
   let _selBtn=null;
   function hideSelButton(){ if(_selBtn){_selBtn.remove();_selBtn=null;} }
-  // v4.15.0: mehrere Buttons nebeneinander (z.B. GMaps + Route + Regel)
+  // v5.0.0: mehrere Buttons nebeneinander (z.B. GMaps + Route + Regel)
   function showSelButtons(x,y,btns){
     hideSelButton();
     const wrap=document.createElement('div');
@@ -4150,8 +4423,8 @@ if (info) { showDropdown(el, info); } else { closeDropdown(); }
     wrap.style.left=Math.round(x)+'px';
     wrap.style.top=Math.round(y)+'px';
     for(const b of btns){
-      const el=document.createElement('div');
-      el.className='sfhl-sel-btn';
+      const el=document.createElement('button');
+      el.type='button'; el.className='sfhl-sel-btn';
       el.textContent=b.label;
       el.title=b.title;
       // mousedown statt click: verhindert, dass die Textauswahl vorher kollabiert
@@ -4161,25 +4434,29 @@ if (info) { showDropdown(el, info); } else { closeDropdown(); }
     document.body.appendChild(wrap);
     _selBtn=wrap;
   }
-  function showSelButton(x,y,label,title,onAct){ showSelButtons(x,y,[{label,title,onAct}]); }
   function createRuleFromSelection(term){
     if(RULES.some(r=>r.term===term)){ toast('Regel existiert bereits','info'); return; }
     RULES.unshift({ id:uid(), term, color:'#fff3a3', enabled:true, alarm:false });
-    saveRules(); renderRules(); rescanSoon(true);
+    saveRules(); renderRules(); rescanSoon();
     const short = term.length>30 ? term.slice(0,29)+'…' : term;
-    toast('Regel angelegt: „'+short+'"','success');
+    toast('Regel angelegt: „'+short+'“','success',6000,{label:'Rückgängig',fn:()=>{RULES=RULES.filter(r=>r.term!==term);saveRules();renderRules();rescanSoon();}});
   }
 
   // --- Geräte-Doku-Lookup: Code-Typ aus markiertem Text erkennen ---
-  function detectCodeType(s){
-    const t=(s||'').trim();
-    if(!t||t.length<3||t.length>40||/\s/.test(t)) return null;
-    if(/^[A-Za-z0-9]{2,}-[A-Za-z0-9.\/+]{2,}$/.test(t) && /[A-Za-z]/.test(t)) return 'order'; // RSG30-A1A3ABA1, FMR10B-AAAB…+Z1
-    if(/^\d{8,12}$/.test(t)) return 'auftrag';                                               // 3800345039
-    if(/^[A-Za-z0-9]+$/.test(t) && /[A-Za-z]/.test(t) && /\d/.test(t)) {
-      return t.length >= 9 ? 'serial' : 'root';  // lang+alphanum = Seriennr (MC023616000), kurz = Produkt-Root (FMR60B)
-    }
+  function detectCodeType(s) {
+    const t = (s || '').trim();
+    if (t.length < 4 || t.length > 40 || /\s/.test(t)) return null;
+    if (/^\d{8,12}$/.test(t)) return t[0] === '0' ? null : 'auftrag';          // 3800345039, aber keine Case-Nummer
+    if (t !== t.toUpperCase() && t !== t.toLowerCase()) return null;            // „On-Site" ist kein Code
+    // Vor dem Bindestrich müssen Buchstaben und Ziffern stehen: RSG30-A1A3, nicht Follow-up
+    if (/^(?=[a-z0-9]*[a-z])(?=[a-z0-9]*\d)[a-z0-9]{3,}-[a-z0-9.\/+]{2,}$/i.test(t)) return 'order';
+    if (/^(?=(?:.*\d){4})(?=.*[a-z])[a-z0-9]{9,}$/i.test(t)) return 'serial';   // MC023616000
+    if (/^[a-z]{2,5}\d{1,3}[a-z0-9]{0,3}$/i.test(t)) return 'root';             // FMR60B
     return null;
+  }
+  function hasDokuFor(type) {
+    const ok = { order: ['order', 'root', 'free'], serial: ['serial', 'free'], auftrag: ['auftrag', 'free'], root: ['root', 'free'] }[type] || [];
+    return loadDokuLinks().some(l => l.enabled !== false && ok.includes(l.type));
   }
   // Wert je Typ — Popup kann alle Typen anbieten, nicht nur den erkannten.
   function dokuCandidates(type, text){
@@ -4193,7 +4470,7 @@ if (info) { showDropdown(el, info); } else { closeDropdown(); }
     hideDokuPopup();
     const cand = dokuCandidates(type, text);
     const all = loadDokuLinks().filter(l => l.enabled !== false);
-    if(!all.length){ toast('Keine Doku-Vorlagen geladen — bitte Config in den Einstellungen importieren','info',4500); return; }
+    if(!all.length){ toast('Noch keine Doku-Links angelegt. Das geht im Tab „Doku“.','info',4500); return; }
     const label = gt => (_DOKU_GROUPS.find(g=>g[0]===gt)||[gt,gt])[1];
     const groupHtml = gt => {
       const ls = all.filter(l=>l.type===gt); if(!ls.length) return '';
@@ -4225,15 +4502,12 @@ if (info) { showDropdown(el, info); } else { closeDropdown(); }
     if(r.bottom>window.innerHeight-8) pop.style.top=Math.max(8, y-r.height-16)+'px';
   }
 
-  // --- v4.15.0: Adress-Shortcuts (GMaps-Suche + Route von der eigenen Adresse) ---
-  // Heuristik für Adressen: mehrteiliger Text mit Zahl, der eine PLZ, eine
-  // Straße mit Hausnummer oder ein Komma enthält. Codes (ohne Leerzeichen)
-  // laufen vorher in detectCodeType und kollidieren daher nicht.
-  function looksLikeAddress(s){
-    if(!s || s.length<8 || s.length>80 || !/\s/.test(s) || !/\d/.test(s) || !/[A-Za-zÄÖÜäöüß]{3}/.test(s)) return false;
-    return /\b\d{5}\b/.test(s)
-        || /(straße|strasse|str\.|weg|platz|allee|gasse|ring|damm|ufer|chaussee)\s*\.?\s*\d/i.test(s)
-        || s.includes(',');
+  // --- Adress-Shortcuts: Google-Maps-Suche und Route von der eigenen Adresse ---
+  function looksLikeAddress(s) {
+    if (!s || s.length < 8 || s.length > 80) return false;
+    const street = /(straße|strasse|str\.|weg|platz|allee|gasse|ring|damm|ufer|chaussee)\s*\d+\s*[a-z]?\b/i.test(s);
+    const city = /(^|[\s,-])\d{4,5}\s+[A-ZÄÖÜ][a-zäöüß]{2,}/.test(s); // PLZ und Ort
+    return street || (city && (s.includes(',') || /^(?:[A-Z]{1,2}-)?\d{4,5}\s/.test(s)));
   }
   function mapsSearchUrl(q){ return 'https://www.google.com/maps/search/?api=1&query='+encodeURIComponent(q); }
   function mapsRouteUrl(from,to){ return 'https://www.google.com/maps/dir/?api=1&origin='+encodeURIComponent(from)+'&destination='+encodeURIComponent(to); }
@@ -4263,7 +4537,7 @@ if (info) { showDropdown(el, info); } else { closeDropdown(); }
     return { x: e.pageX, y: e.pageY, win };
   }
   function handleSelectionMouseup(e){
-    if(e.target.closest && e.target.closest('.sfhl-panel,.sfhl-sel-wrap,.sfhl-doku-pop,.sfhl-trigger')) return;
+    if(e.target.closest && e.target.closest('.sfhl-panel,.sfhl-sel-wrap,.sfhl-doku-pop,.sfhl-trigger,.sfhl-modal-ov')) return;
     const { x, y, win } = selEventCoords(e);
     setTimeout(()=>{ // Selektion ist erst nach dem mouseup final
       // unsichtbare Zeichen entfernen (Zero-Width, NBSP) und Whitespace normalisieren
@@ -4271,21 +4545,13 @@ if (info) { showDropdown(el, info); } else { closeDropdown(); }
       if(t.length<2||t.length>80){ hideSelButton(); return; }
       // für die Code-Erkennung Rand-Satzzeichen/Klammern abstreifen: „(FMR10B)" → „FMR10B"
       const code=t.replace(/^[^A-Za-z0-9]+|[^A-Za-z0-9]+$/g,'');
-      const ct = loadDokuOn() ? detectCodeType(code) : null;
-      if(ct){ showSelButton(x+6, y+10, '📄 Doku-Links', '„'+code+'" — Dokumentations-Links öffnen', ()=>showDokuPopup(x+6, y+10, code, ct)); return; }
-      // v4.15.0: Adresse markiert → GMaps-Suche + Route (Startadresse aus den Einstellungen)
-      if(loadDokuOn() && looksLikeAddress(t)){
-        const btns=[
-          { label:'🗺️ GMaps', title:'„'+t+'" in Google Maps suchen', onAct:()=>window.open(mapsSearchUrl(t),'_blank','noopener') },
-          { label:'🚗 Route', title:'Route von deiner Adresse (Einstellungen) nach „'+t+'"', onAct:()=>openRoute(t) },
-        ];
-        if(loadSelRuleOn() && isCaseListView()) btns.push({ label:'➕ Regel', title:'„'+t+'" als Markierungs-Regel anlegen', onAct:()=>createRuleFromSelection(t) });
-        showSelButtons(x+6, y+10, btns);
-        return;
-      }
-      // v4.14.0: nur auf echten Case-Listenansichten — auf WorkOrder-/Detailseiten stört der Button
-      if(loadSelRuleOn() && isCaseListView()){ showSelButton(x+6, y+10, '➕ Regel aus Auswahl', '„'+t+'" als Markierungs-Regel anlegen', ()=>createRuleFromSelection(t)); return; }
-      hideSelButton();
+      const btns = [], ct = loadDokuOn() ? detectCodeType(code) : null;
+      if (ct && hasDokuFor(ct)) btns.push({ label: 'Doku-Links', title: 'Dokumentation zu „' + code + '“', onAct: () => showDokuPopup(x + 6, y + 10, code, ct) });
+      else if (loadDokuOn() && looksLikeAddress(t)) btns.push(
+        { label: 'Google Maps', title: '„' + t + '“ in Google Maps suchen', onAct: () => window.open(mapsSearchUrl(t), '_blank', 'noopener') },
+        { label: 'Route', title: 'Route von deiner Adresse nach „' + t + '“', onAct: () => openRoute(t) });
+      if (loadSelRuleOn() && isCaseListView()) btns.push({ label: 'Regel anlegen', title: 'Zeilen mit „' + t + '“ markieren', onAct: () => createRuleFromSelection(t) });
+      if (btns.length) showSelButtons(x + 6, y + 10, btns); else hideSelButton();
     },10);
   }
   function handleSelectionMousedown(e){
@@ -4294,38 +4560,13 @@ if (info) { showDropdown(el, info); } else { closeDropdown(); }
   }
   document.addEventListener('mouseup', handleSelectionMouseup);
   document.addEventListener('mousedown', handleSelectionMousedown, true);
-  // FIX v4.6.4: Zeilen über den Datensatz-Link (Record-Id) identifizieren statt über den
-  // Zeilentext — sonst gilt eine Zeile als "neu", sobald sich z. B. eine Alters-Spalte
-  // ("vor 5 Minuten" → "vor 6 Minuten") ändert → Fehlalarme. Text nur als Fallback.
-  function rowKey(r) {
-    try {
-      const a = r.querySelector('a[href*="/lightning/r/"]');
-      if (a) { const m = (a.getAttribute('href')||'').match(/\/r\/\w+\/([a-zA-Z0-9]{15,18})\//); if (m) return 'id:'+m[1]; }
-    } catch {}
-    const cells=r.querySelectorAll('td');let t='';for(const c of cells)t+=(c.innerText||c.textContent||'');return 'tx:'+t;
-  }
-  function snapshotMarked() { const set=new Set();document.querySelectorAll('.tm-sfhl-mark').forEach(r=>set.add(rowKey(r)));return set; }
-  function highlightAndBlink(snap) {
-    highlightRows(true);
-    if(!snap)return;
-    let alarmHits=0;
-    document.querySelectorAll('.tm-sfhl-mark').forEach(r=>{
-      if(!snap.has(rowKey(r))){
-        r.classList.add('sfhl-new-match');setTimeout(()=>r.classList.remove('sfhl-new-match'),3000);
-        // v4.5.0 SLA-Alarm: neue Treffer-Zeile, deren Regel das alarm-Flag trägt
-        const rid=r.dataset.sfhlRule; const rule=rid&&RULES.find(x=>x.id===rid);
-        if(rule&&rule.alarm)alarmHits++;
-      }
-    });
-    if(alarmHits>0)fireSlaAlarm(alarmHits);
-  }
-
-  // ===== v4.5.0: SLA-Alarm — meldet neue Treffer von Alarm-Regeln nach Auto-Refresh =====
+  // ===== Alarm: meldet neue Treffer von Regeln mit Glocke =====
   let _slaBlinkId=null, _slaOrigTitle=null;
-  function fireSlaAlarm(n){
-    try{ if(loadSla('blink'))startTitleBlink(n); }catch{}
-    try{ if(loadSla('sound'))playBeep(); }catch{}
-    try{ if(loadSla('notify'))showSlaNotification(n); }catch{}
+  function fireSlaAlarm(n, terms = []){
+    if(loadSla('blink'))startTitleBlink(n);
+    if(loadSla('sound'))playBeep();
+    if(loadSla('notify'))showSlaNotification(n, terms);
+    if(document.hasFocus())toast(`${n} ${n>1?'neue Treffer':'neuer Treffer'}: ${terms.map(t=>t.length>40?t.slice(0,39)+'…':t).join(', ')}`,'warn',6000);
   }
   function startTitleBlink(n){
     if(document.hasFocus())return; // Tab ist im Blick → kein Blinken nötig
@@ -4341,22 +4582,25 @@ if (info) { showDropdown(el, info); } else { closeDropdown(); }
   }
   window.addEventListener('focus',stopTitleBlink);
   function playBeep(){
-    const Ctx=window.AudioContext||window.webkitAudioContext; if(!Ctx)return;
-    const ctx=new Ctx(); if(ctx.resume)ctx.resume();
-    const o=ctx.createOscillator(),g=ctx.createGain();
-    o.type='sine';o.frequency.value=880;o.connect(g);g.connect(ctx.destination);
-    const t=ctx.currentTime;
-    g.gain.setValueAtTime(0.0001,t);
-    g.gain.exponentialRampToValueAtTime(0.18,t+0.02);
-    g.gain.exponentialRampToValueAtTime(0.0001,t+0.35);
-    o.start(t);o.stop(t+0.36);
-    o.onended=()=>{try{ctx.close();}catch{}};
+    try {
+      const Ctx=window.AudioContext||window.webkitAudioContext; if(!Ctx)return;
+      const ctx=new Ctx(); if(ctx.resume)ctx.resume();
+      const o=ctx.createOscillator(),g=ctx.createGain(),t=ctx.currentTime;
+      o.type='sine';o.frequency.value=880;o.connect(g);g.connect(ctx.destination);
+      g.gain.setValueAtTime(0.0001,t);
+      g.gain.exponentialRampToValueAtTime(0.18,t+0.02);
+      g.gain.exponentialRampToValueAtTime(0.0001,t+0.35);
+      o.start(t);o.stop(t+0.36);
+      // Browser spielen Ton erst nach dem ersten Klick auf der Seite
+      setTimeout(()=>{ if(ctx.state==='suspended')logErr('Alarm-Ton','vom Browser blockiert, bitte einmal in die Seite klicken'); ctx.close().catch(()=>{}); },1000);
+    } catch(e) { logErr('Alarm-Ton',e); }
   }
-  function showSlaNotification(n){
+  function notify(title, body, onClick){
     if(!('Notification'in window)||Notification.permission!=='granted')return;
-    const nt=new Notification('Neue Case-Treffer',{body:`${n} neue${n>1?'':'r'} Treffer einer Alarm-Regel in der Liste.`,tag:'sfhl-sla'});
-    nt.onclick=()=>{try{window.focus();}catch{}nt.close();};
+    try { const nt=new Notification(title,{body,tag:'sfhl-'+title}); nt.onclick=()=>{window.focus();nt.close();if(onClick)onClick();}; }
+    catch(e) { logErr('Benachrichtigung',e); }
   }
+  function showSlaNotification(n, terms){ notify('Neue Case-Treffer', `${n} ${n>1?'neue Treffer':'neuer Treffer'}: ${terms.join(', ').slice(0,120)}`); }
 
   // ===== Visibility =====
   function isCaseListPage() {
@@ -4379,12 +4623,31 @@ if (info) { showDropdown(el, info); } else { closeDropdown(); }
     for (const s of HEADER_STRATEGIES) { try { const el = document.querySelector(s); if (el) return el; } catch {} }
     return null;
   }
-  let _headerBtn = null;
+  let _headerBtn = null, _hdrState = '';
+  // Punkt am Knopf: grün = Liste wird überwacht, gelb = Alarm ruht oder Fehler, grau = aus
+  function watchState() {
+    if (!loadRefreshOn()) return ['off', 'Auto-Refresh ist aus'];
+    if (isCaseListView()) return _noBtnTold ? ['warn', 'Der Aktualisieren-Knopf von Salesforce wurde nicht gefunden'] : ['on', 'Liste wird automatisch aktualisiert'];
+    if (!RULES.some(r => r.enabled && r.alarm)) return ['off', 'Auto-Refresh läuft nur in der Case-Liste'];
+    return Date.now() - alarmAlive() < 150000 ? ['on', 'Alarm läuft in einem anderen Browser-Tab'] : ['warn', 'Alarm ruht, weil keine Case-Liste offen ist'];
+  }
+  function updateHeaderDot() {
+    if (!_ready) return;
+    const [state, text] = watchState(), key = state + text + !!_headerBtn;
+    if (key === _hdrState) return; _hdrState = key;
+    for (const d of document.querySelectorAll('.sfhl-hdr-dot,.sfhl-trigger .sfhl-dot')) { d.classList.toggle('off', state === 'off'); d.classList.toggle('warn', state === 'warn'); }
+    const b = _headerBtn && _headerBtn.querySelector('button');
+    if (b) { b.title = 'SF Tools (Alt+R): ' + text; b.setAttribute('aria-label', b.title); }
+    triggerBtn.title = text;
+    const n = $('.sfhl-watch-note'); n.textContent = state === 'warn' ? text + (isCaseListView() ? '.' : '. Tipp: Lass die Liste in einem eigenen Browser-Tab offen.') : ''; n.hidden = state !== 'warn';
+    updateRfStatus();
+  }
   function buildHeaderBtn() {
     const li = document.createElement('li');
     li.className = 'slds-global-actions__item sfhl-hdr-item';
     li.innerHTML = '<button type="button" class="slds-button slds-button_icon slds-button_icon-container slds-global-actions__item-action sfhl-hdr-btn" title="SF Tools (Alt+R)" aria-label="SF Tools öffnen"><span class="sfhl-hdr-mark"><svg viewBox="0 0 24 24"><path d="M4 20h16"/><path d="M6 16l8.5-8.5a2.1 2.1 0 0 1 3 3L9 19l-4 1 1-4z"/></svg></span><span class="sfhl-hdr-dot"></span></button>';
     li.querySelector('button').addEventListener('click', e => { e.preventDefault(); e.stopPropagation(); panel.classList.contains('open') ? closePanel() : openPanel(); });
+    _hdrState = '';
     return li;
   }
   function ensureHeaderBtn() {
@@ -4403,69 +4666,212 @@ if (info) { showDropdown(el, info); } else { closeDropdown(); }
     // Floating zeigen, wenn so gewählt — oder als Fallback, wenn Header gewollt, aber nicht gefunden.
     const showFloat = pos === 'floating' || (pos === 'header' && !headerOk);
     triggerBtn.style.display = showFloat ? 'inline-flex' : 'none';
+    updateHeaderDot();
   }
-  updateVis();
-  // Re-Injection: SF rendert den Header bei Navigation neu — Icon regelmäßig wiederherstellen.
-  setInterval(updateVis, 2500);
-  // FIX #5: Cache-Invalidierung in pushState + popstate integriert (statt 1s-Polling)
-  const origPush = history.pushState;
-  history.pushState = function() { const r=origPush.apply(this,arguments);_contactApiCache=null;_contactApiCacheId=null;setTimeout(()=>{updateVis();if(isCaseListPage())highlightRows(true);},100);setTimeout(restartRefresh,500);setTimeout(prefetchContactApi,1500);return r; };
-  window.addEventListener('popstate', () => { _contactApiCache=null;_contactApiCacheId=null;setTimeout(()=>{updateVis();if(isCaseListPage())highlightRows(true);},100);setTimeout(restartRefresh,500);setTimeout(prefetchContactApi,1500); });
+  // Seitenwechsel innerhalb von Salesforce (ohne Neuladen)
+  let _lastUrl = location.href;
+  function onNavigate() {
+    if (location.href === _lastUrl) return;
+    _lastUrl = location.href;
+    hideCountdown(); hideSelButton(); hideDokuPopup();
+    setTimeout(() => { updateVis(); highlightRows(); }, 100);
+    setTimeout(restartRefresh, 500);
+    setTimeout(prefetchContactApi, 1500);
+    setTimeout(() => { if (panel.classList.contains('open')) renderCaseCard(); }, 1200);
+  }
+  for (const fn of ['pushState', 'replaceState']) {
+    const orig = history[fn];
+    history[fn] = function () { const r = orig.apply(this, arguments); onNavigate(); return r; };
+  }
+  window.addEventListener('popstate', onNavigate);
 
   // ===== Auto-Refresh =====
-  let cdId=null,rfId=null,rfObs=null,plId=null,nextAt=null;
-  let _lastActivity = 0;
-  document.addEventListener('input',     () => { _lastActivity = Date.now(); }, { passive: true, capture: true });
-  document.addEventListener('mousedown', () => { _lastActivity = Date.now(); }, { passive: true, capture: true });
-  function clearCd(){if(cdId){clearInterval(cdId);cdId=null;}} function clearRf(){if(rfId){clearInterval(rfId);rfId=null;}}
-  function setLbl(b,s){if(b){b.innerText=String(s);b.title=`Refresh in ${s}s`;}} function clrLbl(){const b=getRefreshButton();if(b){b.innerText='';b.title='Auto-Refresh aus';}}
-  function updateRfRing() {
-    const ringEl = panel.querySelector('.sfhl-rf-ring');
-    const statusEl = panel.querySelector('.sfhl-rf-ring-status');
-    const lblEl = panel.querySelector('.sfhl-rf-ring-lbl');
-    const progEl = panel.querySelector('.sfhl-rf-ring-prog');
-    if (!ringEl) return;
-    if (!nextAt || !loadRefreshOn()) {
-      ringEl.classList.remove('vis');
-      if (statusEl) statusEl.textContent = loadRefreshOn() ? 'Warte auf Seite…' : 'Refresh deaktiviert';
+  // Ein Takt pro Sekunde. Der Countdown ist ein eigenes Element über der Seite, am Salesforce-Knopf
+  // selbst wird nichts verändert.
+  let _rfTimer = null, _nextAt = 0, _noBtnSince = 0, _noBtnTold = false, _cdEl = null, _lastTyped = 0, _lastClick = 0;
+  document.addEventListener('input', e => { if (!e.target.closest?.(TOOL_UI)) _lastTyped = Date.now(); }, { passive: true, capture: true });
+  document.addEventListener('mousedown', e => { if (!e.target.closest?.(TOOL_UI)) _lastClick = Date.now(); }, { passive: true, capture: true });
+  function busyReason() {
+    if (Date.now() - _lastTyped < 5000) return 'Wartet, solange du tippst';
+    return Date.now() - _lastClick < 1500 ? 'Wartet kurz, du klickst gerade' : '';
+  }
+  function hideCountdown() { if (_cdEl) { _cdEl.remove(); _cdEl = null; } }
+  function placeCountdown(b) {
+    const r = b.getBoundingClientRect(), rem = Math.max(0, Math.ceil((_nextAt - Date.now()) / 1000));
+    if (!r.width || r.bottom < 0 || r.top > window.innerHeight) { hideCountdown(); return; }
+    if (!_cdEl) { _cdEl = document.createElement('div'); _cdEl.className = 'sfhl-cd'; _cdEl.setAttribute('aria-hidden', 'true'); document.documentElement.appendChild(_cdEl); }
+    _cdEl.textContent = rem ? rem + ' s' : '…';
+    _cdEl.style.left = r.left + r.width / 2 + 'px'; _cdEl.style.top = r.bottom - 5 + 'px';
+  }
+  function updateRfStatus() {
+    const el = $('.sfhl-rf-status'); if (!el) return;
+    const left = Math.max(0, Math.ceil((_nextAt - Date.now()) / 1000));
+    el.textContent = loadRefreshOn() && isCaseListView() && _nextAt && !_noBtnTold ? (left ? `Nächste Aktualisierung in ${left} s` : busyReason() || 'Aktualisiert…') : watchState()[1];
+  }
+  function refreshTick() {
+    if (!loadRefreshOn() || !isCaseListView()) { stopRefresh(); return; }
+    const now = Date.now(), b = getRefreshButton();
+    if (!b) {
+      hideCountdown(); _noBtnSince = _noBtnSince || now;
+      if (now - _noBtnSince > 20000 && !_noBtnTold) { _noBtnTold = true; updateHeaderDot(); toast('Der Aktualisieren-Knopf von Salesforce wurde nicht gefunden. Auto-Refresh und Alarm ruhen.', 'warn', 8000); }
       return;
     }
-    const total = loadRefreshSecs();
-    const rem = Math.max(0, Math.ceil((nextAt - Date.now()) / 1000));
-    if (progEl) progEl.style.strokeDashoffset = String(263.9 * (1 - rem / total));
-    if (lblEl) lblEl.textContent = rem + 's';
-    const typing = Date.now() - _lastActivity < 5000;
-    if (statusEl) statusEl.textContent = !isCaseListView() ? 'Nicht auf Case-Listenseite' : typing ? 'Pausiert – du tippst gerade' : 'Nächster Refresh in…';
-    ringEl.classList.add('vis');
+    _noBtnSince = 0; if (_noBtnTold) { _noBtnTold = false; updateHeaderDot(); }
+    if (!_nextAt) _nextAt = now + loadRefreshSecs() * 1000;
+    if (now >= _nextAt && !b.disabled && !busyReason()) { b.click(); _nextAt = now + loadRefreshSecs() * 1000; setTimeout(highlightRows, 1500); }
+    placeCountdown(b);
+    if (panel.classList.contains('open')) updateRfStatus();
   }
-  function startCd(secs){const b=getRefreshButton();if(!b)return;clearCd();nextAt=Date.now()+secs*1000;setLbl(b,secs);updateRfRing();cdId=setInterval(()=>{const rem=Math.max(0,nextAt-Date.now());setLbl(getRefreshButton(),Math.ceil(rem/1000));updateRfRing();if(rem<=0)clearCd();},1000);}
-  function startLoop(){const secs=loadRefreshSecs();if(!loadRefreshOn()){stopRefresh();return;}clearRf();clearCd();startCd(secs);rfId=setInterval(()=>{const b=getRefreshButton();if(!b){waitBtn(startLoop);clearRf();clearCd();return;}if(Date.now()-_lastActivity<5000){startCd(secs);return;}const snap=snapshotMarked();b.click();setTimeout(()=>highlightAndBlink(snap),1500);startCd(secs);},secs*1000);}
-  // FIX (B3): stopRefresh räumt auch waitBtn-Observer + Polling auf — sonst läuft nach
-  // SPA-Navigation weg von der Case-Liste ein 1s-Intervall + MutationObserver endlos weiter.
-  function stopRefresh(){clearRf();clearCd();if(rfObs){rfObs.disconnect();rfObs=null;}if(plId){clearInterval(plId);plId=null;}clrLbl();updateRfRing();}
-  function restartRefresh(){if(loadRefreshOn()&&isCaseListView())waitBtn(startLoop);else stopRefresh();}
-  function waitBtn(cb){if(getRefreshButton()){cb?.();return;}if(rfObs){rfObs.disconnect();rfObs=null;}if(plId){clearInterval(plId);plId=null;}rfObs=new MutationObserver(()=>{if(getRefreshButton()){rfObs.disconnect();rfObs=null;if(plId){clearInterval(plId);plId=null;}cb?.();}});rfObs.observe(document.documentElement,{childList:true,subtree:true});plId=setInterval(()=>{if(getRefreshButton()){if(rfObs){rfObs.disconnect();rfObs=null;}clearInterval(plId);plId=null;cb?.();}},1000);}
-  // FIX v4.6.4: Wird das Skript erst NACH dem load-Event injiziert (langsamer
-  // Tampermonkey-Start), feuerte der Listener nie → Auto-Refresh blieb bis zur ersten
-  // Navigation tot. readyState-Check als Absicherung.
-  const _initAfterLoad = () => {
-    setTimeout(restartRefresh, 800);
-    setTimeout(prefetchContactApi, 1500);
+  function stopRefresh() { clearInterval(_rfTimer); _rfTimer = null; _nextAt = 0; _noBtnSince = 0; _noBtnTold = false; hideCountdown(); updateHeaderDot(); updateRfStatus(); }
+  function restartRefresh() {
+    stopRefresh();
+    if (!loadRefreshOn() || !isCaseListView()) return;
+    _rfTimer = setInterval(refreshTick, 1000); refreshTick();
+  }
+  window.addEventListener('scroll', () => { if (_cdEl) { const b = getRefreshButton(); if (b) placeCountdown(b); else hideCountdown(); } }, { passive: true, capture: true });
+
+  // ===== Case-Karte im Panel: Dieses Gerät, Kopfdaten, Rückfrage, Wiedervorlage =====
+  const caseCard = $('.sfhl-case-card');
+  const caseUrl = id => location.origin + '/lightning/r/Case/' + id + '/view';
+  function deviceLinks(get) {
+    const serial = get('seriennummer').trim(), product = get('produkt').trim(), out = [];
+    const code = (product.match(/[A-Za-z0-9][A-Za-z0-9.\/+-]*/g) || []).find(x => ['order', 'root'].includes(detectCodeType(x))) || '';
+    for (const l of loadDokuLinks()) {
+      if (l.enabled === false) continue;
+      const v = l.type === 'serial' ? serial : l.type === 'root' ? code.split('-')[0] : l.type === 'order' ? (code.includes('-') ? code : '') : '';
+      if (v) out.push(`<a class="sfhl-doku-lnk" href="${escH(l.url.replace(/%s/g, encodeURIComponent(v)))}" target="_blank" rel="noopener noreferrer" title="${escH((l.label || l.key) + ': ' + v)}">${escH(l.key || l.label)}</a>`);
+    }
+    return { serial, product, links: loadDokuOn() ? out : [] };
+  }
+  const fmtAt = t => { const d = new Date(t), p2 = n => String(n).padStart(2, '0'); return `${d.toDateString() === new Date().toDateString() ? '' : p2(d.getDate()) + '.' + p2(d.getMonth() + 1) + '. '}${p2(d.getHours())}:${p2(d.getMinutes())}`; };
+  function renderCaseCard() {
+    const r = recordFromUrl(), id = r && r.type === 'Case' ? r.id : '', rem = loadReminders();
+    let h = '';
+    if (id) {
+      const get = caseValues(), dev = deviceLinks(get), nr = get('case'), firma = get('firma');
+      h += `<div class="sfhl-cc-h"><b>Case ${escH(nr)}</b><span>${escH(firma)}</span></div>`;
+      if (dev.serial || dev.product) h += `<div class="sfhl-cc-dev"><span>Dieses Gerät: ${escH([dev.product, dev.serial].filter(Boolean).join(', '))}</span>${dev.links.join('')}</div>`;
+      h += '<div class="sfhl-cc-acts"><button type="button" class="sfhl-btn-sm" data-cc="copy">Kopfdaten kopieren</button><button type="button" class="sfhl-btn-sm" data-cc="ask">Angaben erfragen</button><button type="button" class="sfhl-btn-sm" data-cc="remind">Wiedervorlage</button></div>';
+    }
+    h += rem.map(x => `<div class="sfhl-cc-rem${x.at <= Date.now() ? ' due' : ''}"><span>${x.at <= Date.now() ? 'Fällig seit' : 'Wiedervorlage'} ${fmtAt(x.at)}</span><a href="${escH(caseUrl(x.id))}" target="_blank" rel="noopener">${x.id === id ? 'Dieser Case' : 'Case öffnen'}</a><button type="button" class="sfhl-btn-sm" data-cc="done" data-id="${escH(x.id)}">Erledigt</button></div>`).join('');
+    caseCard.innerHTML = h; caseCard.hidden = !h;
+  }
+  caseCard.addEventListener('click', e => {
+    const b = e.target.closest('[data-cc]'); if (!b) return;
+    if (b.dataset.cc === 'copy') copyCaseHead();
+    else if (b.dataset.cc === 'ask') askMissing();
+    else if (b.dataset.cc === 'remind') addReminder();
+    else { saveReminders(loadReminders().filter(x => x.id !== b.dataset.id)); renderCaseCard(); }
+  });
+  function copyCaseHead() {
+    const get = caseValues(), id = currentCaseId();
+    const lines = [['Case', get('case')], ['Betreff', get('betreff')], ['Firma', get('firma')], ['Gerät', get('produkt')], ['Seriennummer', get('seriennummer')], ['Link', id && caseUrl(id)]];
+    copyText(lines.filter(l => l[1]).map(l => l.join(': ')).join('\n'), 'Kopfdaten kopiert');
+  }
+  const MISSING_DEFAULT = 'Seriennummer | Serial number\nFoto des Typenschilds | Photo of the nameplate\nFehlercode oder Fehlermeldung | Error code or message\nProzessdaten (Medium, Temperatur, Druck) | Process data (medium, temperature, pressure)\nZeitpunkt des ersten Auftretens | When the problem first occurred';
+  function missingItems() { return (localStorage.getItem('sfhl_missing_items') || MISSING_DEFAULT).split('\n').map(l => l.split('|').map(s => s.trim())).filter(x => x[0]).slice(0, 20); }
+  async function askMissing() {
+    const get = caseValues(), items = missingItems(), en = loadDefaultLang() === 'en';
+    const known = it => { const k = Object.keys(FIELD_DEFAULTS).find(f => norm(it[0]) === norm(FIELD_DEFAULTS[f].name)); return k ? !!get(k) : false; };
+    const res = await dlg({
+      title: 'Welche Angaben fehlen?',
+      fields: items.map((it, i) => { const has = known(it); return { key: String(i), type: 'checkbox', label: it[0], value: norm(it[0]) === 'seriennummer' && !has, hint: has ? 'steht schon im Case' : '' }; }),
+      buttons: [{ label: 'Rückfrage kopieren', value: 'ok', primary: true }],
+    });
+    if (!res) return;
+    const pick = items.filter((_, i) => res.values[i]); if (!pick.length) { toast('Nichts angekreuzt.', 'info'); return; }
+    copyText((en ? 'To help you quickly, please send us the following details:' : 'Damit wir Ihnen schnell helfen können, benötigen wir noch folgende Angaben:') + '\n\n' + pick.map(it => '• ' + (en ? it[1] || it[0] : it[0])).join('\n'), 'Rückfrage kopiert, jetzt in die Antwort einfügen');
+  }
+
+  // ----- Wiedervorlage -----
+  function loadReminders() {
+    try { const a = JSON.parse(localStorage.getItem(LS_REMIND) || '[]'); return Array.isArray(a) ? a.filter(x => x && /^500\w{12,15}$/.test(x.id) && Number.isFinite(x.at)).sort((x, y) => x.at - y.at) : []; }
+    catch (e) { logErr('Wiedervorlage', e); return []; }
+  }
+  function saveReminders(a) { lsSet(LS_REMIND, JSON.stringify(a)); }
+  async function addReminder() {
+    const id = currentCaseId(); if (!id) return;
+    const local = d => new Date(d.getTime() - d.getTimezoneOffset() * 6e4).toISOString().slice(0, 16);
+    const day = new Date(); do day.setDate(day.getDate() + 1); while (day.getDay() % 6 === 0); day.setHours(8, 0, 0, 0);
+    const res = await dlg({ title: 'Wiedervorlage', html: '<p>Erinnert dich in diesem Browser. Gespeichert werden nur die Case-ID und die Uhrzeit.</p>', fields: [{ key: 'at', type: 'datetime-local', label: 'Eigene Zeit', value: local(new Date(Date.now() + 4 * 36e5)) }], buttons: [{ label: 'In 1 Stunde', value: 'h' }, { label: 'Nächster Werktag 8:00', value: 'd' }, { label: 'Zur eigenen Zeit', value: 'c', primary: true }] });
+    if (!res) return;
+    const at = res.btn === 'h' ? Date.now() + 36e5 : res.btn === 'd' ? day.getTime() : new Date(res.values.at).getTime();
+    if (!(at > Date.now())) { toast('Die Zeit liegt in der Vergangenheit.', 'warn'); return; }
+    saveReminders([...loadReminders().filter(x => x.id !== id), { id, at }]); renderCaseCard();
+    toast('Wiedervorlage ' + fmtAt(at), 'success');
+  }
+  function checkReminders() {
+    const all = loadReminders(), due = all.filter(x => x.at <= Date.now() && !x.told); if (!due.length) return;
+    due.forEach(x => { x.told = 1; }); saveReminders(all); // andere Browser-Tabs melden dann nicht noch einmal
+    const open = () => window.open(caseUrl(due[0].id), '_blank', 'noopener');
+    toast(due.length > 1 ? due.length + ' Wiedervorlagen sind fällig' : 'Wiedervorlage ist fällig', 'warn', 60000, due.length > 1 ? { label: 'Anzeigen', fn: openPanel } : { label: 'Case öffnen', fn: open });
+    notify('Wiedervorlage fällig', due.length > 1 ? due.length + ' Cases' : 'Klicken, um den Case zu öffnen', open);
+    if (panel.classList.contains('open')) renderCaseCard();
+  }
+  setInterval(checkReminders, 20000);
+
+  // ===== Diagnose: was findet das Skript auf dieser Seite? Ohne Kundendaten. =====
+  function diagnose() {
+    const rows = isCaseListPage() ? getRows() : [], yes = b => (b ? 'gefunden' : 'nicht gefunden');
+    const get = caseValues(), rec = recordFromUrl(), out = [
+      ['Version', VERSION],
+      ['Seite', isCaseListView() ? 'Case-Liste' : rec ? 'Datensatz ' + rec.type : 'andere'],
+      ['Knopf in der Kopfleiste', yes(getHeaderActions())],
+    ];
+    if (isCaseListPage()) {
+      const x = rows[0] && rowReader(true)(rows[0]);
+      out.push(['Zeilen', String(rows.length)], ['Spalten', x && x.cols ? x.cols.map(c => c.name).join(', ') : 'nicht gefunden'], ['Aktualisieren-Knopf', yes(getRefreshButton())], ['Case-ID in den Zeilen', rows.length ? yes(!rowKey(rows[0]).startsWith('tx:')) : 'keine Zeilen']);
+    }
+    if (rec) {
+      const c = contactContext();
+      out.push(['Kontakt-Link', yes(c.contactId)], ['Kontaktabruf', _contactApiDisabled ? 'von Salesforce abgelehnt, es zählt die sichtbare Seite' : currentContact(c) ? 'ok' : 'noch keine Daten']);
+      for (const k of ['kontakt', ...Object.keys(FIELD_DEFAULTS)]) out.push(['Feld ' + (k === 'kontakt' ? 'Kontakt' : FIELD_DEFAULTS[k].name), yes(get(k))]);
+    }
+    out.push(['E-Mail-Editoren verbunden', String(_attachedDocs)], ['Speicher belegt', Math.round(Object.keys(localStorage).filter(k => k.startsWith('sfhl_')).reduce((n, k) => n + localStorage.getItem(k).length, 0) / 1024) + ' KB'], ['Fehler', _errLog.length ? _errLog.slice(-10).join('\n') : 'keine']);
+    return out;
+  }
+  $('.sfhl-act-diag').onclick = async () => {
+    const d = diagnose();
+    const r = await dlg({ title: 'Diagnose', html: `<p>Enthält keine Kundendaten und kann bei Problemen weitergegeben werden.</p><table class="sfhl-diag">${d.map(x => `<tr><th>${escH(x[0])}</th><td>${escH(x[1])}</td></tr>`).join('')}</table>`, buttons: [{ label: 'Kopieren', value: 'c', primary: true }], cancel: 'Schließen' });
+    if (r) copyText(d.map(x => x.join(': ')).join('\n'), 'Diagnose kopiert');
   };
+
+  // ===== Kurze Einrichtung beim ersten Start =====
+  async function showSetup() {
+    const res = await dlg({
+      title: 'Willkommen bei Salesforce Tools', cancel: 'Später',
+      fields: [
+        { key: 'name', label: 'Dein Name für die Signatur', value: loadUname() },
+        { key: 'lang', type: 'select', label: 'Sprache der Textbausteine', value: loadLangSetting(), options: [['auto', 'Automatisch aus dem Case'], ['de', 'Deutsch'], ['en', 'Englisch']] },
+        { key: 'rules', type: 'checkbox', value: true, label: 'Beispielregeln für die Case-Liste behalten' },
+        { key: 'tag', type: 'checkbox', value: false, label: 'Regelname in der Zeile anzeigen', hint: 'hilft, wenn Farben schwer zu unterscheiden sind' },
+        { key: 'dupes', type: 'checkbox', value: false, label: 'Mehrfache Firma oder Seriennummer kennzeichnen' },
+      ],
+      buttons: [{ label: 'Mit Team-Datei', value: 'team' }, { label: 'Fertig', value: 'ok', primary: true }],
+    });
+    saveFlag('setup_done', true); if (!res) return;
+    saveUname(res.values.name); saveDefaultLang(res.values.lang); saveFlag('row_tag', res.values.tag); saveFlag('dupes', res.values.dupes);
+    if (!res.values.rules) { RULES = []; saveRules(); }
+    reloadState();
+    if (res.btn === 'team') { fileInput.value = ''; fileInput.click(); }
+  }
+
+  // ===== Start =====
+  const rescanSoon = debounce(highlightRows, 80);
+  _ready = true;
+  syncSettingsUi(); updatePill(); renderCaseCard();
+  a11y(panel); a11y(paletteEl); renderBackups(); updateVis();
+  setInterval(updateVis, 2500); // Salesforce baut die Kopfleiste beim Navigieren neu auf
+  const _initAfterLoad = () => { highlightRows(); setTimeout(restartRefresh, 800); setTimeout(prefetchContactApi, 1500); setTimeout(checkReminders, 3000); };
   if (document.readyState === 'complete') _initAfterLoad();
   else window.addEventListener('load', _initAfterLoad);
-
-  // FIX #5: URL-Polling entfernt — pushState-Override + popstate decken SPA-Navigation bereits ab
-
-  // ===== Triggers =====
-  const rescanSoon = debounce((full=false) => { if(isCaseListPage()) highlightRows(full); }, 80);
-  (function kick(){let tries=0;const k=setInterval(()=>{if(!isCaseListPage()){clearInterval(k);return;}if(highlightRows())clearInterval(k);if(++tries>120)clearInterval(k);},200);})();
-  if(document.body){const obs=new MutationObserver(muts=>{for(const mu of muts){if(mu.addedNodes?.length){for(const n of mu.addedNodes){if(n instanceof Element&&(n.matches?.('tr,table')||n.querySelector?.('tr,table'))){rescanSoon(false);return;}}}if(mu.type==='characterData'){rescanSoon(false);return;}}});obs.observe(document.body,{childList:true,subtree:true,characterData:true});}
-  // Periodic fallback: MutationObserver greift nicht über SF native Shadow DOM Boundaries.
-  // highlightRows(false) markiert neue Zeilen nach, ohne bereits korrekte zu entfernen.
-  setInterval(() => { if (isCaseListPage()) highlightRows(false); }, 5000);
-  // FIX (B4): Deep-Scan (querySelectorAll('*') über alle Shadow Roots) ist teuer — als reiner
-  // Fallback reicht 30s; neue Editoren/Iframes erkennt primär der MutationObserver oben.
+  new MutationObserver(muts => {
+    if (!isCaseListPage()) return;
+    for (const mu of muts) {
+      if (mu.type === 'characterData' ? mu.target.parentElement?.closest('td,th') : [...mu.addedNodes, ...mu.removedNodes].some(n => (n instanceof Element && (n.matches('tr,td,table') || n.querySelector('tr,table'))) || mu.target.closest?.('td'))) { rescanSoon(); return; }
+    }
+  }).observe(document.documentElement, { childList: true, subtree: true, characterData: true });
+  setInterval(highlightRows, 5000);  // Änderungen im Shadow DOM sieht der Observer nicht, Fristen laufen ab
   setInterval(periodicScan, 30000);
 
   console.log('[SFHL] Init complete');
